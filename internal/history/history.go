@@ -9,8 +9,10 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -33,6 +35,14 @@ type Outage struct {
 
 type DB struct {
 	sql *sql.DB
+
+	// mu protege openID. El gateway corre una goroutine de poleo por equipo,
+	// todas comparten esta *DB, y openID es un mapa compartido entre todas:
+	// sin este lock, dos equipos abriendo/cerrando cortes en simultaneo
+	// pueden pisarse el mapa y el runtime aborta el proceso entero con
+	// "concurrent map writes" -- un corte de UN equipo tirando abajo el
+	// poleo de todos.
+	mu sync.Mutex
 	// corte abierto por equipo
 	openID map[string]int64
 }
@@ -116,7 +126,19 @@ func (db *DB) DetectGap(dev string, now time.Time, threshold time.Duration) erro
 	return nil
 }
 
+// RecordEvent persiste un evento de la maquina de cortes.
+//
+// Toda la funcion corre bajo un unico lock, no solo los accesos sueltos a
+// openID: en OutageUpdated y OutageClosed la secuencia es leer el id
+// abierto, decidir que hacer, y (en Closed) borrarlo del mapa -- eso es una
+// seccion critica de punta a punta, no accesos independientes que alcance
+// con proteger por separado. Serializar la funcion entera es ademas gratis
+// en la practica: SQLite solo admite un escritor a la vez, asi que estas
+// llamadas ya se serializaban en la base subyacente.
 func (db *DB) RecordEvent(dev string, ev poller.Event) error {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+
 	switch ev.Kind {
 	case poller.OutageOpened:
 		kind := "parcial"
@@ -137,6 +159,12 @@ func (db *DB) RecordEvent(dev string, ev poller.Event) error {
 	case poller.OutageUpdated:
 		id, ok := db.openID[dev]
 		if !ok {
+			// No deberia pasar en el flujo normal (la maquina de estados
+			// siempre emite OutageOpened antes de un Updated), pero si
+			// pasara no queremos perder el evento en silencio: sin este
+			// log no habria ningun rastro para diagnosticarlo despues.
+			slog.Warn("evento de corte descartado: actualizacion sin corte abierto previo",
+				"equipo", dev, "evento", string(ev.Kind))
 			return nil
 		}
 		kind := "parcial"
@@ -152,6 +180,10 @@ func (db *DB) RecordEvent(dev string, ev poller.Event) error {
 	case poller.OutageClosed:
 		id, ok := db.openID[dev]
 		if !ok {
+			// Idem OutageUpdated: cerrar un corte que no se abrio antes no
+			// deberia pasar, pero si pasa tiene que quedar visible.
+			slog.Warn("evento de corte descartado: cierre sin corte abierto previo",
+				"equipo", dev, "evento", string(ev.Kind))
 			return nil
 		}
 		delete(db.openID, dev)

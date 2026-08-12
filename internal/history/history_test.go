@@ -2,6 +2,7 @@ package history
 
 import (
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -122,4 +123,37 @@ func TestEvidence(t *testing.T) {
 	if n != 1 {
 		t.Fatalf("se esperaba 1 fila de evidencia, hay %d", n)
 	}
+}
+
+// TestRecordEventConcurrent reproduce la arquitectura real del gateway: una
+// goroutine de poleo por equipo, todas compartiendo la misma *DB. openID es
+// un mapa comun a todos los equipos, asi que aunque cada goroutine de este
+// test solo toca su propio equipo, las lecturas/escrituras del mapa en si
+// se intercalan igual. Sin proteccion, `go test -race` tiene que reportar
+// la carrera (y en produccion dispara "concurrent map writes", que aborta
+// el proceso entero por un corte en un solo equipo).
+func TestRecordEventConcurrent(t *testing.T) {
+	db := openTemp(t)
+	t0 := time.Unix(1755000000, 0).UTC()
+	devices := []string{"AMB", "MED", "INV", "SUB"}
+
+	var wg sync.WaitGroup
+	for _, dev := range devices {
+		wg.Add(1)
+		go func(dev string) {
+			defer wg.Done()
+			for i := 0; i < 50; i++ {
+				db.RecordEvent(dev, poller.Event{
+					Kind: poller.OutageOpened, Start: t0, Vars: []string{"X"}, Cycles: 1,
+				})
+				db.RecordEvent(dev, poller.Event{
+					Kind: poller.OutageUpdated, Vars: []string{"X"}, Cycles: 2,
+				})
+				db.RecordEvent(dev, poller.Event{
+					Kind: poller.OutageClosed, End: t0.Add(time.Minute),
+				})
+			}
+		}(dev)
+	}
+	wg.Wait()
 }
