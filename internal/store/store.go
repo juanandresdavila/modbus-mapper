@@ -3,6 +3,7 @@
 package store
 
 import (
+	"log"
 	"sync"
 
 	"github.com/juanandresdavila/modbus-mapper/internal/device"
@@ -140,6 +141,29 @@ func (s *Store) Update(devName string, values map[string]float64, mask []uint16,
 	if ds == nil {
 		return
 	}
+
+	// Una mascara de largo distinto al que le corresponde al equipo es un bug
+	// del poller (no una condicion de campo): no hay forma de saber a que
+	// variables corresponden los bits que faltan o sobran. Escribirla tal
+	// cual dejaria una palabra de mascara nueva conviviendo con una vieja, y
+	// el estado/fallas calculados sobre esa mezcla mentirian. En vez de
+	// degradarse en silencio, todo el ciclo se descarta y el equipo entero
+	// se marca no confiable: mascara en cero, Unreachable, todas las
+	// variables contadas como falladas. Los valores retenidos (el ultimo
+	// dato bueno) no se tocan; la falla se senala en mascara/estado, no
+	// pisando el dato.
+	if len(mask) != len(ds.mask) {
+		log.Printf("store: %s: ciclo %d descartado, la mascara trajo %d palabras y hacian falta %d "+
+			"(desajuste del poller) -- equipo marcado Unreachable", devName, cycle, len(mask), len(ds.mask))
+		for i := range ds.mask {
+			ds.mask[i] = 0
+		}
+		ds.cycle, ds.epoch, ds.status = cycle, epoch, StatusUnreachable
+		ds.failed = len(ds.dev.Variables)
+		s.writeDiag(ds)
+		return
+	}
+
 	h := s.ensureHolding(ds.dev.Publish.Unit)
 	c := s.ensureCoils(ds.dev.Publish.Unit)
 
@@ -163,16 +187,26 @@ func (s *Store) Update(devName string, values map[string]float64, mask []uint16,
 		}
 	}
 
-	// Bloque de diagnostico. El orden de los primeros cuatro registros es un
-	// contrato: epoch(+0,+1), mascara(+2), ciclo(+3). Los campos nuevos crecen
-	// hacia adelante para no mover nada de lo que ya este leyendo un cliente.
+	s.writeDiag(ds)
+}
+
+// writeDiag escribe el bloque de diagnostico de un equipo a partir de su
+// estado ya actualizado en ds. Un solo lugar para el layout de registros
+// (que es un contrato) evita que el camino normal y el de mascara invalida
+// terminen escribiendolo de formas distintas.
+//
+// El orden de los primeros cuatro registros es el contrato heredado:
+// epoch(+0,+1), mascara[0](+2), ciclo(+3). Los campos nuevos crecen hacia
+// adelante para no mover nada de lo que ya este leyendo un cliente.
+func (s *Store) writeDiag(ds *devState) {
+	h := s.ensureHolding(ds.dev.Publish.Unit)
 	d := ds.dev.Publish.Diag
-	h[d] = uint16(epoch >> 16)
-	h[d+1] = uint16(epoch & 0xFFFF)
+	h[d] = uint16(ds.epoch >> 16)
+	h[d+1] = uint16(ds.epoch & 0xFFFF)
 	h[d+2] = ds.mask[0]
-	h[d+3] = cycle
+	h[d+3] = ds.cycle
 	h[d+4] = uint16(ds.failed)
-	h[d+5] = uint16(st)
+	h[d+5] = uint16(ds.status)
 	for i := 1; i < len(ds.mask); i++ {
 		h[d+5+uint16(i)] = ds.mask[i]
 	}

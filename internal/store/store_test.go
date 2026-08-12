@@ -1,6 +1,7 @@
 package store
 
 import (
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -22,6 +23,24 @@ func ambientDevice() *device.Device {
 	for _, n := range names {
 		d.Variables = append(d.Variables, device.Variable{
 			Name: n, FC: 3, Type: device.Float32, Order: device.ABCD, Scale: 1,
+		})
+	}
+	return d
+}
+
+// manyVarsDevice tiene mas de 16 variables: la mascara de validez necesita
+// mas de una palabra de 16 bits (dos, en este caso), que es el caso que
+// dispara el bug de mascaras cortas.
+func manyVarsDevice() *device.Device {
+	d := &device.Device{
+		Name:    "GRID",
+		Conn:    device.ConnConfig{Host: "h", Port: 502, Timeout: time.Second},
+		Poll:    device.PollConfig{Interval: time.Second},
+		Publish: device.PublishConfig{Unit: 1, Mode: device.Compact, Base: 0, Diag: 40},
+	}
+	for i := 0; i < 20; i++ {
+		d.Variables = append(d.Variables, device.Variable{
+			Name: fmt.Sprintf("V%d", i), FC: 3, Type: device.Float32, Order: device.ABCD, Scale: 1,
 		})
 	}
 	return d
@@ -92,6 +111,13 @@ func TestReadOutOfRange(t *testing.T) {
 	if _, ok := s.ReadHolding(1, 60000, 2); ok {
 		t.Fatal("una direccion no mapeada no puede devolver ok")
 	}
+	// El bloque de diagnostico de ambientDevice ocupa 10-15 (Diag=10, 6
+	// registros); 16 en adelante no esta mapeado. Un rango que arranca
+	// mapeado (14) pero se sale del mapa a mitad de camino (16, 17) tiene
+	// que fallar entero, no devolver los dos primeros registros y listo.
+	if _, ok := s.ReadHolding(1, 14, 4); ok {
+		t.Fatal("un rango que empieza mapeado pero se sale del mapa no puede devolver ok")
+	}
 }
 
 func TestCoilsInMirrorMode(t *testing.T) {
@@ -109,6 +135,79 @@ func TestCoilsInMirrorMode(t *testing.T) {
 	bits, ok := s.ReadCoils(1, 10, 1)
 	if !ok || !bits[0] {
 		t.Fatalf("el coil tiene que publicarse en su direccion original: ok=%v bits=%v", ok, bits)
+	}
+}
+
+// Si el poller manda una mascara de un largo distinto al que le corresponde
+// al equipo, no hay forma de saber a que variables corresponden los bits que
+// faltan (o sobran): es un bug del poller, no una condicion de campo. El
+// datastore no puede seguir publicando como si nada -- eso dejaria una
+// palabra de mascara nueva conviviendo con una vieja, exactamente lo que el
+// diseno prohibe. Tiene que marcar el equipo entero como no confiable este
+// ciclo en vez de degradarse en silencio.
+func TestShortMaskMarksDeviceUnreachable(t *testing.T) {
+	d := manyVarsDevice()
+	s := New([]*device.Device{d})
+
+	// Ciclo bueno: 20 variables, todas OK (bits 0-19 en dos palabras), V0 en 12.5.
+	s.Update("GRID", map[string]float64{"V0": 12.5}, []uint16{0xFFFF, 0x000F}, 1, 100, StatusOK)
+
+	// Ciclo con la mascara corta: un equipo de 20 variables necesita 2
+	// palabras de mascara, esta trae solo 1.
+	s.Update("GRID", map[string]float64{"V0": 999}, []uint16{0xFFFF}, 2, 200, StatusOK)
+
+	snap := s.Snapshot("GRID")
+	if snap.Status != StatusUnreachable {
+		t.Fatalf("con mascara corta el estado tiene que quedar Unreachable, hubo %v", snap.Status)
+	}
+	if snap.Failed != len(d.Variables) {
+		t.Fatalf("con mascara corta se tienen que contar todas las variables como falladas, hubo %d de %d",
+			snap.Failed, len(d.Variables))
+	}
+	for i, word := range snap.Mask {
+		if word != 0 {
+			t.Fatalf("con mascara corta todas las palabras de mascara tienen que quedar en cero, "+
+				"palabra %d valia 0x%X", i, word)
+		}
+	}
+	// El bloque de diagnostico tiene que reflejar lo mismo: fallas=20 (addr
+	// Diag+4=44), estado=Unreachable (addr Diag+5=45).
+	regs, ok := s.ReadHolding(1, 44, 2)
+	if !ok {
+		t.Fatal("no se pudo leer el bloque de diagnostico")
+	}
+	if regs[0] != uint16(len(d.Variables)) {
+		t.Fatalf("la cantidad de fallas en el diagnostico tiene que ser %d, hubo %d", len(d.Variables), regs[0])
+	}
+	if Status(regs[1]) != StatusUnreachable {
+		t.Fatalf("el estado en el diagnostico tiene que ser Unreachable, hubo %d", regs[1])
+	}
+	// El valor retenido del ciclo bueno anterior no se pisa con el 999 del
+	// ciclo con mascara invalida: ningun fallo puede publicar datos viejos
+	// (ni parciales) como si fueran frescos.
+	regs, _ = s.ReadHolding(1, 0, 2) // V0 es la primera variable: addr 0
+	if got := decodeF32(regs); got != 12.5 {
+		t.Fatalf("el valor retenido no se tiene que tocar en un ciclo con mascara invalida, hubo %v", got)
+	}
+}
+
+// Un equipo de mas de 16 variables con la mascara del largo correcto sigue
+// funcionando normal: el chequeo de largo no tiene que interferir con el
+// caso sano.
+func TestCorrectLengthMaskStillWorks(t *testing.T) {
+	d := manyVarsDevice()
+	s := New([]*device.Device{d})
+	s.Update("GRID", map[string]float64{"V19": 42}, []uint16{0xFFFF, 0x000F}, 5, 500, StatusOK)
+
+	snap := s.Snapshot("GRID")
+	if snap.Status != StatusOK {
+		t.Fatalf("con la mascara del largo correcto el estado tiene que ser el que se publico, hubo %v", snap.Status)
+	}
+	if snap.Failed != 0 {
+		t.Fatalf("con las 20 variables marcadas OK no tiene que haber fallas, hubo %d", snap.Failed)
+	}
+	if len(snap.Mask) != 2 || snap.Mask[0] != 0xFFFF || snap.Mask[1] != 0x000F {
+		t.Fatalf("la mascara se tiene que publicar tal cual la mando el poller, hubo %v", snap.Mask)
 	}
 }
 
