@@ -1,0 +1,63 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>modbus-mapper</title>
+<style>
+  body { font: 14px system-ui, sans-serif; margin: 1.5rem; background: #111; color: #eee; }
+  h1 { font-size: 1.2rem; } h2 { font-size: 1rem; margin-bottom: .3rem; }
+  .equipo { border: 1px solid #333; border-radius: 6px; padding: 1rem; margin-bottom: 1rem; }
+  table { border-collapse: collapse; width: 100%; }
+  td, th { padding: .25rem .5rem; text-align: left; border-bottom: 1px solid #222; }
+  th { color: #888; font-weight: normal; }
+  .num { text-align: right; font-variant-numeric: tabular-nums; }
+  .badge { padding: .1rem .5rem; border-radius: 4px; font-size: .85rem; }
+  .ok { background: #14532d; } .parcial { background: #78350f; }
+  .total, .caido { background: #7f1d1d; }
+  .mala { color: #f87171; }
+  a { color: #93c5fd; }
+</style>
+<h1>modbus-mapper — <a href="/cortes">ver cortes</a></h1>
+<div id="app">cargando…</div>
+<script>
+const ESTADOS = ["ok", "parcial", "total", "caido"];
+const NOMBRES = ["OK", "PARCIAL", "TOTAL", "EQUIPO CAIDO"];
+
+// Los nombres de equipo y de variable salen de archivos de configuracion que
+// escribe el usuario: nunca son de confianza. Se arma la pagina como texto
+// (innerHTML) por simplicidad, asi que hay que escapar a mano todo lo que no
+// sea un numero o un valor de un enum fijo nuestro, o un nombre malicioso
+// podria inyectar HTML/JS en el panel.
+function esc(s) {
+  return String(s).replace(/[&<>"']/g, c => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+  }[c]));
+}
+
+async function refrescar() {
+  let datos;
+  try {
+    datos = await (await fetch("/api/values")).json();
+  } catch (e) {
+    document.getElementById("app").textContent = "sin conexion con el gateway";
+    return;
+  }
+  const ahora = Math.floor(Date.now() / 1000);
+  const partes = [];
+  for (const [equipo, d] of Object.entries(datos)) {
+    const clase = ESTADOS[d.estado] || "caido";
+    const edad = d.epoch ? ahora - d.epoch : -1;
+    const nombres = Object.keys(d.valores || {}).sort();
+    const filas = nombres.map(n =>
+      `<tr><td>${esc(n)}</td><td class="num">${Number(d.valores[n]).toFixed(3)}</td></tr>`
+    ).join("");
+    partes.push(`<div class="equipo">
+      <h2>${esc(equipo)} <span class="badge ${clase}">${NOMBRES[d.estado] || "?"}</span></h2>
+      <p>ciclo ${d.ciclo} · edad del dato ${edad}s · fallas ${d.fallas}
+         ${d.stats ? `· reconexiones ${d.stats.Reconnects} · microcortes ${d.stats.Microcuts}` : ""}</p>
+      <table><tr><th>variable</th><th class="num">valor</th></tr>${filas}</table>
+    </div>`);
+  }
+  document.getElementById("app").innerHTML = partes.join("");
+}
+refrescar();
+setInterval(refrescar, 2000);
+</script>

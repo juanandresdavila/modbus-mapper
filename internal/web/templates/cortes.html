@@ -1,0 +1,63 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>cortes — modbus-mapper</title>
+<style>
+  body { font: 14px system-ui, sans-serif; margin: 1.5rem; background: #111; color: #eee; }
+  table { border-collapse: collapse; width: 100%; }
+  td, th { padding: .3rem .6rem; text-align: left; border-bottom: 1px solid #222; }
+  th { color: #888; font-weight: normal; }
+  .microcorte { color: #86efac; }
+  .total, .parcial { color: #f87171; }
+  .gateway { color: #fbbf24; }
+  .abierto { font-weight: bold; }
+  a { color: #93c5fd; }
+</style>
+<h1>Cortes — <a href="/">volver al panel</a></h1>
+<p><label>equipo: <select id="filtro"><option value="">todos</option></select></label></p>
+<table id="tabla">
+  <tr><th>equipo</th><th>tipo</th><th>inicio</th><th>fin</th><th>ciclos</th><th>variables</th></tr>
+</table>
+<script>
+let cortes = [];
+
+// El nombre de equipo y la lista de variables afectadas salen de la
+// configuracion del usuario y llegan tal cual desde /api/cortes: hay que
+// escaparlos antes de meterlos en innerHTML para que un nombre no pueda
+// inyectar HTML/JS en el panel. "tipo" no hace falta escaparlo: lo genera
+// nuestro propio codigo desde un enum fijo (parcial/total/gateway/microcorte).
+function esc(s) {
+  return String(s).replace(/[&<>"']/g, c => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+  }[c]));
+}
+
+function pintar() {
+  const eq = document.getElementById("filtro").value;
+  const filas = cortes
+    .filter(c => !eq || c.equipo === eq)
+    .map(c => `<tr>
+        <td>${esc(c.equipo)}</td>
+        <td class="${c.tipo}">${c.tipo}</td>
+        <td>${c.inicio}</td>
+        <td class="${c.fin ? "" : "abierto"}">${c.fin || "EN CURSO"}</td>
+        <td>${c.ciclos}</td>
+        <td>${esc(c.variables)}</td>
+      </tr>`).join("");
+  document.getElementById("tabla").innerHTML =
+    '<tr><th>equipo</th><th>tipo</th><th>inicio</th><th>fin</th><th>ciclos</th><th>variables</th></tr>' + filas;
+}
+
+async function cargar() {
+  const d = await (await fetch("/api/cortes")).json();
+  cortes = d.cortes || [];
+  const equipos = [...new Set(cortes.map(c => c.equipo))];
+  const sel = document.getElementById("filtro");
+  const actual = sel.value;
+  sel.innerHTML = '<option value="">todos</option>' +
+    equipos.map(e => `<option ${e === actual ? "selected" : ""}>${esc(e)}</option>`).join("");
+  pintar();
+}
+document.getElementById("filtro").addEventListener("change", pintar);
+cargar();
+setInterval(cargar, 10000);
+</script>
