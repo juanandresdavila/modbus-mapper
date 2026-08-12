@@ -1,0 +1,22 @@
+# Definiciones de equipos reales: NO se versionan.
+# Este repo es publico y las direcciones, mapas y nombres de los equipos de una
+# planta no tienen por que estar aca. Los ejemplos si se versionan.
+equipos/*.yaml
+equipos/*.yml
+!equipos/ejemplo-*.yaml
+
+# Datos de corrida
+data/
+*.db
+*.db-wal
+*.db-shm
+
+# Binarios
+bin/
+*.exe
+
+# Entorno local
+.env
+.env.local
+.DS_Store
+.terminos-prohibidos

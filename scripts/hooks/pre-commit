@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+# Corta el commit si algo que parece infraestructura real se coló al indice.
+#
+# Este repo es publico y el que lo usa mantiene sus definiciones de equipos en
+# `equipos/`, que esta gitignoreado. Un `git add -f` distraido, o un ejemplo
+# escrito con la IP que uno tenia a mano, alcanzan para publicar el mapa de una
+# red industrial. Esto es la red.
+#
+# Instalar: make hooks   (o: git config core.hooksPath scripts/hooks)
+
+set -uo pipefail
+
+# Solo lo que esta por commitearse, y solo archivos de texto que siguen vivos.
+archivos=$(git diff --cached --name-only --diff-filter=ACM)
+[ -z "$archivos" ] && exit 0
+
+fallo=0
+reportar() {
+	if [ "$fallo" -eq 0 ]; then
+		echo "COMMIT BLOQUEADO — parece haber datos de una red real:" >&2
+		echo >&2
+	fi
+	fallo=1
+	echo "  $1" >&2
+}
+
+# 1. Direcciones IP privadas (RFC 1918). Para ejemplos usar 192.0.2.x (RFC 5737).
+#    Se excluye 127.0.0.1 y 0.0.0.0, que son legitimas en codigo y en tests.
+patron_ip='(^|[^0-9.])(10\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}|192\.168\.[0-9]{1,3}\.[0-9]{1,3}|172\.(1[6-9]|2[0-9]|3[01])\.[0-9]{1,3}\.[0-9]{1,3})([^0-9]|$)'
+
+for f in $archivos; do
+	# Archivos binarios afuera.
+	git diff --cached -- "$f" | head -1 | grep -q "^Binary" && continue
+
+	if git diff --cached -U0 -- "$f" | grep -E "^\+" | grep -qE "$patron_ip"; then
+		linea=$(git diff --cached -U0 -- "$f" | grep -E "^\+" | grep -oE "$patron_ip" | head -1 | tr -d ' ')
+		reportar "$f: direccion IP privada ($linea) — para ejemplos usa 192.0.2.x"
+	fi
+done
+
+# 2. Terminos propios del despliegue de cada uno. La lista vive fuera del repo,
+#    justamente para no publicar aca lo que se quiere mantener sin publicar:
+#    un termino por linea en .terminos-prohibidos (gitignoreado).
+lista="$(git rev-parse --show-toplevel)/.terminos-prohibidos"
+if [ -f "$lista" ]; then
+	while IFS= read -r termino; do
+		[ -z "$termino" ] && continue
+		case "$termino" in \#*) continue ;; esac
+		for f in $archivos; do
+			if git diff --cached -U0 -- "$f" | grep -E "^\+" | grep -qiF "$termino"; then
+				reportar "$f: contiene un termino de tu lista privada"
+			fi
+		done
+	done < "$lista"
+fi
+
+if [ "$fallo" -ne 0 ]; then
+	echo >&2
+	echo "Si es un falso positivo: git commit --no-verify" >&2
+	exit 1
+fi
+exit 0
