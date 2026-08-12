@@ -1,0 +1,30 @@
+equipo:
+  nombre: AMB
+  descripcion: >
+    Equipo de ejemplo: estacion ambiental ficticia con varios esclavos
+    Modbus internos, mezcla de enteros escalados y float32, y microcortes
+    previstos por diseno.
+
+conexion:
+  host: 192.0.2.10
+  puerto: 502
+  timeout: 2s
+  reintentos: 0          # los reintentos internos inflan el ciclo, van siempre en 0
+
+poleo:
+  intervalo: 1s
+  gracia: 5s              # microcortes previstos de unos segundos
+  watchdog: 60s
+
+publicar:
+  unit: 1
+  modo: compacto
+  base: 0
+  diagnostico: 10          # epoch(10-11) mascara(12) ciclo(13) fallas(14) estado(15)
+
+variables:
+  - {nombre: TempExterior,    unit: 10, fc: 3, addr: 3,   tipo: int16,   escala: 0.01, unidad: C}
+  - {nombre: Humedad,         unit: 10, fc: 3, addr: 1,   tipo: int16,   escala: 0.1,  unidad: pct}
+  - {nombre: Irradiancia,     unit: 11, fc: 3, addr: 100, tipo: float32, orden: ABCD,  unidad: W/m2}
+  - {nombre: Presion,         unit: 12, fc: 3, addr: 50,  tipo: float32, orden: ABCD,  unidad: hPa}
+  - {nombre: VelocidadViento, unit: 12, fc: 3, addr: 52,  tipo: float32, orden: ABCD,  unidad: m/s}
