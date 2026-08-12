@@ -1,0 +1,82 @@
+package device
+
+import "sort"
+
+// maxGap es el hueco maximo que se tolera dentro de un bloque. Leer algunos
+// registros de mas sale mas barato que una transaccion extra; un hueco grande no.
+const maxGap = 8
+
+// Block es una lectura en bloque: una sola transaccion Modbus que trae varias
+// variables contiguas. Minimizar la carga Modbus es politica explicita en
+// instalaciones industriales, no una optimizacion prematura.
+type Block struct {
+	Unit  byte
+	FC    byte
+	Addr  uint16 // direccion de protocolo, con el offset ya aplicado
+	Count uint16
+	Vars  []int // indices en el slice original de variables
+}
+
+type keyed struct {
+	idx  int
+	unit byte
+	fc   byte
+	addr int
+	regs int
+}
+
+// GroupBlocks agrupa las variables en la menor cantidad de lecturas posible.
+// Corta al cambiar de esclavo o de funcion, ante un hueco mayor a maxGap, o al
+// pasarse de maxRegs registros.
+func GroupBlocks(vars []Variable, offset int, maxRegs uint16) []Block {
+	if len(vars) == 0 {
+		return nil
+	}
+	items := make([]keyed, 0, len(vars))
+	for i, v := range vars {
+		items = append(items, keyed{
+			idx: i, unit: v.Unit, fc: v.FC,
+			addr: int(v.Addr) + offset,
+			regs: v.Type.Registers(),
+		})
+	}
+	sort.Slice(items, func(a, b int) bool {
+		if items[a].unit != items[b].unit {
+			return items[a].unit < items[b].unit
+		}
+		if items[a].fc != items[b].fc {
+			return items[a].fc < items[b].fc
+		}
+		return items[a].addr < items[b].addr
+	})
+
+	var blocks []Block
+	var cur *Block
+	var curEnd int
+
+	flush := func() {
+		if cur != nil {
+			blocks = append(blocks, *cur)
+			cur = nil
+		}
+	}
+	for _, it := range items {
+		end := it.addr + it.regs
+		if cur != nil &&
+			cur.Unit == it.unit && cur.FC == it.fc &&
+			it.addr-curEnd <= maxGap &&
+			end-int(cur.Addr) <= int(maxRegs) {
+			cur.Vars = append(cur.Vars, it.idx)
+			if end > curEnd {
+				curEnd = end
+				cur.Count = uint16(end - int(cur.Addr))
+			}
+			continue
+		}
+		flush()
+		cur = &Block{Unit: it.unit, FC: it.fc, Addr: uint16(it.addr), Count: uint16(it.regs), Vars: []int{it.idx}}
+		curEnd = end
+	}
+	flush()
+	return blocks
+}
