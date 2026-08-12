@@ -12,3 +12,7 @@ poleo:
 publicar:
   unit: 1
   modo: compacto
+  diagnostico: 30
+
+variables:
+  - {nombre: Valor, unit: 1, fc: 3, addr: 0, tipo: int16}

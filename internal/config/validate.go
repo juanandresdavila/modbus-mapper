@@ -1,16 +1,197 @@
 package config
 
-import "github.com/juanandresdavila/modbus-mapper/internal/device"
+import (
+	"fmt"
 
-// ValidateDevice valida un equipo individual. Sin implementar todavia:
-// implementadas en la tarea siguiente.
+	"github.com/juanandresdavila/modbus-mapper/internal/device"
+)
+
+// diagRegs es el tamano del bloque de diagnostico para n variables:
+// epoch(2) + mascara(1) + ciclo(1) + fallas(1) + estado(1) + mascara extra.
+func diagRegs(n int) uint16 {
+	extra := 0
+	if n > 16 {
+		extra = (n - 1) / 16 // registros de mascara mas alla del primero
+	}
+	return uint16(6 + extra)
+}
+
+// PublishedRange devuelve el rango de holding registers que ocupa el equipo,
+// incluido su bloque de diagnostico.
+func PublishedRange(d *device.Device) (lo, hi uint16) {
+	lo, hi = d.Publish.Diag, d.Publish.Diag+diagRegs(len(d.Variables))
+	first := true
+	for _, v := range d.Variables {
+		if v.Type == device.Bool {
+			continue // los bool viven en el espacio de coils, no de holding
+		}
+		var a uint16
+		if d.Publish.Mode == device.Mirror {
+			a = uint16(int(v.Addr) + d.ProtocolOffset)
+		} else {
+			a = d.Publish.Base + publishOffset(d, v.Name)
+		}
+		b := a + uint16(v.Type.Registers())
+		if first {
+			lo, hi = min16(lo, a), max16(hi, b)
+			first = false
+			continue
+		}
+		lo, hi = min16(lo, a), max16(hi, b)
+	}
+	return lo, hi
+}
+
+// publishOffset da el desplazamiento de una variable en modo compacto: las
+// variables se publican contiguas, en el orden de la lista, todas como Float32.
+func publishOffset(d *device.Device, name string) uint16 {
+	var off uint16
+	for _, v := range d.Variables {
+		if v.Name == name {
+			return off
+		}
+		if v.Type != device.Bool {
+			off += 2 // todo se publica como Float32
+		}
+	}
+	return off
+}
+
+// ValidateDevice valida un equipo individual: funciones de escritura,
+// tipos/ordenes desconocidos, testigos invalidos, desborde de direccion tras
+// el offset de protocolo, y solapamiento del bloque de diagnostico con las
+// variables publicadas.
 func ValidateDevice(d *device.Device) error {
+	if d.Name == "" {
+		return fmt.Errorf("el equipo no tiene nombre")
+	}
+	if d.Conn.Host == "" || d.Conn.Port == 0 {
+		return fmt.Errorf("%s: falta host o puerto", d.Name)
+	}
+	if d.Poll.Interval <= 0 {
+		return fmt.Errorf("%s: el intervalo de poleo tiene que ser mayor a cero", d.Name)
+	}
+	if d.Publish.Mode != device.Compact && d.Publish.Mode != device.Mirror {
+		return fmt.Errorf("%s: modo de publicacion desconocido %q", d.Name, d.Publish.Mode)
+	}
+	if len(d.Variables) == 0 {
+		return fmt.Errorf("%s: no declara ninguna variable", d.Name)
+	}
+	seen := map[string]bool{}
+	for _, v := range d.Variables {
+		if v.Name == "" {
+			return fmt.Errorf("%s: hay una variable sin nombre", d.Name)
+		}
+		if seen[v.Name] {
+			return fmt.Errorf("%s: la variable %q esta repetida", d.Name, v.Name)
+		}
+		seen[v.Name] = true
+
+		switch v.FC {
+		case 1, 3, 4:
+		case 5, 6, 15, 16:
+			return fmt.Errorf("%s/%s: la funcion %d es de escritura y este programa "+
+				"no escribe nunca (los coils de comando abren interruptores)", d.Name, v.Name, v.FC)
+		default:
+			return fmt.Errorf("%s/%s: funcion Modbus desconocida: %d", d.Name, v.Name, v.FC)
+		}
+		if v.Type.Registers() == 0 {
+			return fmt.Errorf("%s/%s: tipo de dato desconocido: %q", d.Name, v.Name, v.Type)
+		}
+		switch v.Type {
+		case device.Int16, device.Uint16, device.Int32, device.Uint32, device.Float32, device.Bool:
+		default:
+			return fmt.Errorf("%s/%s: tipo de dato desconocido: %q", d.Name, v.Name, v.Type)
+		}
+		switch v.Order {
+		case device.ABCD, device.CDAB, device.DCBA:
+		default:
+			return fmt.Errorf("%s/%s: orden de bytes desconocido: %q", d.Name, v.Name, v.Order)
+		}
+
+		// La direccion real que se lee (o se publica en modo espejo) es
+		// Addr + offset de protocolo, calculada con aritmetica de enteros
+		// con signo. Si el resultado cae fuera de [0, 65535] antes de la
+		// conversion a uint16, esa conversion envuelve en silencio y el
+		// gateway termina apuntando a un registro arbitrario del equipo sin
+		// ninguna senal de que algo esta mal.
+		addr := int(v.Addr) + d.ProtocolOffset
+		if addr < 0 || addr > 0xFFFF {
+			return fmt.Errorf("%s/%s: la direccion %d mas el offset de protocolo %d da %d, "+
+				"fuera del rango valido de Modbus [0-65535]",
+				d.Name, v.Name, v.Addr, d.ProtocolOffset, addr)
+		}
+		last := addr + v.Type.Registers() - 1
+		if last > 0xFFFF {
+			return fmt.Errorf("%s/%s: la direccion %d mas el offset de protocolo %d ocupa hasta "+
+				"el registro %d (tipo %s, %d registros), fuera del rango valido de Modbus [0-65535]",
+				d.Name, v.Name, v.Addr, d.ProtocolOffset, last, v.Type, v.Type.Registers())
+		}
+
+		if v.Witness != nil && v.Witness.Min >= v.Witness.Max {
+			return fmt.Errorf("%s/%s: rango del testigo invalido (%v-%v)",
+				d.Name, v.Name, v.Witness.Min, v.Witness.Max)
+		}
+	}
+	// El bloque de diagnostico no puede pisar variables publicadas.
+	diagLo := d.Publish.Diag
+	diagHi := diagLo + diagRegs(len(d.Variables))
+	for _, v := range d.Variables {
+		if v.Type == device.Bool {
+			continue
+		}
+		var a uint16
+		if d.Publish.Mode == device.Mirror {
+			a = uint16(int(v.Addr) + d.ProtocolOffset)
+		} else {
+			a = d.Publish.Base + publishOffset(d, v.Name)
+		}
+		b := a + uint16(v.Type.Registers())
+		if a < diagHi && diagLo < b {
+			return fmt.Errorf("%s: el bloque de diagnostico (%d-%d) pisa a la variable %s (%d-%d)",
+				d.Name, diagLo, diagHi-1, v.Name, a, b-1)
+		}
+	}
 	return nil
 }
 
-// ValidateSet valida el conjunto de equipos cargados de un directorio
-// (choques de direcciones entre equipos que comparten unit). Sin implementar
-// todavia: implementadas en la tarea siguiente.
+// ValidateSet valida el conjunto: nombres unicos y sin choques de direcciones
+// entre equipos que comparten unit ID.
 func ValidateSet(devs []*device.Device) error {
+	names := map[string]bool{}
+	for _, d := range devs {
+		if names[d.Name] {
+			return fmt.Errorf("hay dos equipos con el nombre %q", d.Name)
+		}
+		names[d.Name] = true
+	}
+	for i := 0; i < len(devs); i++ {
+		for j := i + 1; j < len(devs); j++ {
+			a, b := devs[i], devs[j]
+			if a.Publish.Unit != b.Publish.Unit {
+				continue
+			}
+			aLo, aHi := PublishedRange(a)
+			bLo, bHi := PublishedRange(b)
+			if aLo < bHi && bLo < aHi {
+				return fmt.Errorf("%s (%d-%d) y %s (%d-%d) se pisan en el unit %d: "+
+					"cambia la base de alguno de los dos",
+					a.Name, aLo, aHi-1, b.Name, bLo, bHi-1, a.Publish.Unit)
+			}
+		}
+	}
 	return nil
+}
+
+func min16(a, b uint16) uint16 {
+	if a < b {
+		return a
+	}
+	return b
+}
+func max16(a, b uint16) uint16 {
+	if a > b {
+		return a
+	}
+	return b
 }
