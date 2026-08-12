@@ -367,6 +367,47 @@ func TestBothWitnessesEvaluatedIndependently(t *testing.T) {
 	}
 }
 
+// Cada variable resuelve su propio offset de protocolo segun su espacio de
+// direcciones (ver device.Device.OffsetFor). decodeBlock es el punto del
+// poller que hace esa cuenta para traducir la direccion del bloque (ya con
+// el offset aplicado) a un indice dentro de los bytes crudos que llegaron
+// por la red; un equipo con offsets de bits y de registros distintos tiene
+// que decodificar las dos sin mezclar uno con el otro.
+func TestDecodeBlockResolvesOffsetPerVariableSpace(t *testing.T) {
+	bits := -1
+	regs := -40000
+	d := &device.Device{
+		Name:            "PROT",
+		BitsOffset:      &bits,
+		RegistersOffset: &regs,
+		Variables: []device.Variable{
+			{Name: "coil", FC: 1, Addr: 10, Type: device.Bool, Order: device.ABCD, Scale: 1},      // proto 9
+			{Name: "reg", FC: 3, Addr: 40048, Type: device.Float32, Order: device.ABCD, Scale: 1}, // proto 48
+		},
+	}
+	p := &Poller{dev: d}
+	values := map[string]float64{}
+	raw := make([]uint16, 1)
+
+	// Bloque de coils: direccion de protocolo 8, 8 bits en 1 byte. El coil
+	// (proto 9, offset de bits -1) cae en el bit 1 del byte.
+	coilBlock := device.Block{FC: 1, Addr: 8, Count: 8, Vars: []int{0}}
+	p.decodeBlock(coilBlock, []byte{0b00000010}, values, raw)
+	if values["coil"] != 1 {
+		t.Fatalf("el coil (offset de bits -1) se decodifico mal: %v", values)
+	}
+
+	// Bloque de holding: direccion de protocolo 48 (offset de registros
+	// -40000), un Float32 de 42.5.
+	regBlock := device.Block{FC: 3, Addr: 48, Count: 2, Vars: []int{1}}
+	regsData := device.EncodeFloat32(42.5)
+	data := []byte{byte(regsData[0] >> 8), byte(regsData[0]), byte(regsData[1] >> 8), byte(regsData[1])}
+	p.decodeBlock(regBlock, data, values, raw)
+	if values["reg"] != 42.5 {
+		t.Fatalf("el holding register (offset de registros -40000) se decodifico mal: %v", values)
+	}
+}
+
 // Important de la revision: si oneCycle entra en panico antes de llegar a
 // store.Update, el store queda con el estado del ultimo ciclo bueno --que
 // puede ser OK-- publicado para siempre si el panico es deterministico. Se

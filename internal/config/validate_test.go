@@ -151,3 +151,52 @@ func TestValidateAllowsLegitimateNegativeOffset(t *testing.T) {
 		t.Fatalf("un offset negativo legitimo que deja la direccion en rango no tiene que dar error: %v", err)
 	}
 }
+
+// --- Validacion adicional: el desborde se tiene que detectar sea cual sea
+// el offset que se le aplique a la variable (general, o el especifico de su
+// espacio) ---
+
+func TestValidateRejectsNegativeAddressAfterBitsOffset(t *testing.T) {
+	d := validDevice("PROT", 1, 0, 30)
+	d.Variables[0].Name = "EstadoDisyuntor"
+	d.Variables[0].FC = 1
+	d.Variables[0].Type = device.Bool
+	d.Variables[0].Addr = 5
+	bits := -40000
+	d.BitsOffset = &bits
+	err := ValidateDevice(d)
+	if err == nil {
+		t.Fatal("una direccion negativa tras aplicar el offset de bits tiene que dar error")
+	}
+	if !strings.Contains(err.Error(), "EstadoDisyuntor") {
+		t.Fatalf("el error tiene que nombrar la variable: %v", err)
+	}
+}
+
+func TestValidateRejectsAddressOverflowAfterRegistersOffset(t *testing.T) {
+	d := validDevice("PROT", 1, 0, 30)
+	d.Variables[0].Name = "presion"
+	d.Variables[0].Addr = 60000
+	regs := 10000 // 60000 + 10000 = 70000, se pasa de 65535
+	d.RegistersOffset = &regs
+	err := ValidateDevice(d)
+	if err == nil {
+		t.Fatal("una direccion mayor a 65535 tras aplicar el offset de registros tiene que dar error")
+	}
+	if !strings.Contains(err.Error(), "presion") {
+		t.Fatalf("el error tiene que nombrar la variable: %v", err)
+	}
+}
+
+// Un offset de bits fuera de rango no tiene que hacer que una variable de
+// registros -- que sigue cayendo en el general, valido -- se rechace
+// tambien: la resolucion es por variable, no un unico chequeo por equipo.
+func TestValidateBitsOffsetDoesNotAffectRegistersVariable(t *testing.T) {
+	d := validDevice("PROT", 1, 0, 30)
+	d.Variables[0].FC = 3 // holding, cae al general (0), valido
+	bits := -40000        // fuera de rango si se aplicara a Addr=0, pero no le corresponde
+	d.BitsOffset = &bits
+	if err := ValidateDevice(d); err != nil {
+		t.Fatalf("un offset de bits invalido no tiene que afectar a una variable de registros: %v", err)
+	}
+}

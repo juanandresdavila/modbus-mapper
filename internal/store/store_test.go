@@ -138,6 +138,71 @@ func TestCoilsInMirrorMode(t *testing.T) {
 	}
 }
 
+// Un equipo que solo declara el offset general tiene que aplicarlo igual a
+// coils y a holding registers en modo espejo -- el comportamiento de
+// siempre, antes de que existieran los offsets por espacio.
+func TestMirrorModeGeneralOffsetAppliesToBothSpaces(t *testing.T) {
+	d := &device.Device{
+		Name:           "PROT",
+		Conn:           device.ConnConfig{Host: "h", Port: 502},
+		Poll:           device.PollConfig{Interval: time.Second},
+		Publish:        device.PublishConfig{Unit: 1, Mode: device.Mirror, Diag: 41000},
+		ProtocolOffset: -40000,
+		Variables: []device.Variable{
+			{Name: "Coil1", FC: 1, Addr: 40010, Type: device.Bool, Order: device.ABCD, Scale: 1},
+			{Name: "Reg1", FC: 3, Addr: 40048, Type: device.Float32, Order: device.ABCD, Scale: 1},
+		},
+	}
+	s := New([]*device.Device{d})
+	s.Update("PROT", map[string]float64{"Coil1": 1, "Reg1": 7}, []uint16{0b11}, 1, 1, StatusOK)
+
+	bits, ok := s.ReadCoils(1, 10, 1) // 40010 - 40000
+	if !ok || !bits[0] {
+		t.Fatalf("el coil, con solo offset general, tiene que caer en 10: ok=%v bits=%v", ok, bits)
+	}
+	// Todo se publica como Float32 (dos registros), sea cual sea el tipo de
+	// origen: ver "Reglas de dominio" en CLAUDE.md.
+	regs, ok := s.ReadHolding(1, 48, 2) // 40048 - 40000
+	if !ok || decodeF32(regs) != 7 {
+		t.Fatalf("el holding register, con solo offset general, tiene que caer en 48: ok=%v regs=%v", ok, regs)
+	}
+}
+
+// Con offsets especificos por espacio, cada uno se aplica al suyo: el coil
+// no usa el offset de registros ni viceversa.
+func TestMirrorModeUsesDifferentOffsetPerSpace(t *testing.T) {
+	bits := -1
+	regs := -40000
+	d := &device.Device{
+		Name:            "PROT",
+		Conn:            device.ConnConfig{Host: "h", Port: 502},
+		Poll:            device.PollConfig{Interval: time.Second},
+		Publish:         device.PublishConfig{Unit: 1, Mode: device.Mirror, Diag: 41000},
+		BitsOffset:      &bits,
+		RegistersOffset: &regs,
+		Variables: []device.Variable{
+			{Name: "EstadoDisyuntor", FC: 1, Addr: 10, Type: device.Bool, Order: device.ABCD, Scale: 1},
+			{Name: "Frecuencia", FC: 3, Addr: 40048, Type: device.Float32, Order: device.ABCD, Scale: 1},
+		},
+	}
+	s := New([]*device.Device{d})
+	s.Update("PROT", map[string]float64{"EstadoDisyuntor": 1, "Frecuencia": 50}, []uint16{0b11}, 1, 1, StatusOK)
+
+	coilBits, ok := s.ReadCoils(1, 9, 1) // 10 + (-1), offset de bits
+	if !ok || !coilBits[0] {
+		t.Fatalf("el coil tiene que caer en 9 (offset de bits -1): ok=%v bits=%v", ok, coilBits)
+	}
+	holdingRegs, ok := s.ReadHolding(1, 48, 2) // 40048 + (-40000), offset de registros
+	if !ok || decodeF32(holdingRegs) != 50 {
+		t.Fatalf("el holding register tiene que caer en 48 (offset de registros -40000): ok=%v regs=%v", ok, holdingRegs)
+	}
+	// El offset de registros no se le tiene que haber aplicado al coil (10 +
+	// -40000 seria negativo, ni siquiera representable como direccion valida).
+	if _, ok := s.ReadCoils(1, 10, 1); ok {
+		t.Fatal("el coil no se tiene que publicar en su direccion cruda sin offset (10): el offset de bits (-1) tiene que haberse aplicado")
+	}
+}
+
 // Si el poller manda una mascara de un largo distinto al que le corresponde
 // al equipo, no hay forma de saber a que variables corresponden los bits que
 // faltan (o sobran): es un bug del poller, no una condicion de campo. El

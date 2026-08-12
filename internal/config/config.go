@@ -41,6 +41,13 @@ type yamlFile struct {
 	} `yaml:"poleo"`
 	Reading struct {
 		ProtocolOffset int `yaml:"offset_protocolo"`
+		// BitsOffset y RegistersOffset son *int (no int) a proposito: un
+		// campo ausente en el YAML tiene que quedar en nil para caer al
+		// general (ProtocolOffset), y un campo declarado en 0 -- un valor
+		// legitimo, no "sin declarar" -- tiene que ganarle al general. Con
+		// int no hay forma de distinguir esos dos casos.
+		BitsOffset      *int `yaml:"offset_protocolo_bits"`
+		RegistersOffset *int `yaml:"offset_protocolo_registros"`
 	} `yaml:"lectura"`
 	Publish struct {
 		Unit byte   `yaml:"unit"`
@@ -80,9 +87,11 @@ func LoadDevice(path string) (*device.Device, error) {
 	}
 
 	d := &device.Device{
-		Name:           f.Equipment.Name,
-		Description:    f.Equipment.Description,
-		ProtocolOffset: f.Reading.ProtocolOffset,
+		Name:            f.Equipment.Name,
+		Description:     f.Equipment.Description,
+		ProtocolOffset:  f.Reading.ProtocolOffset,
+		BitsOffset:      f.Reading.BitsOffset,
+		RegistersOffset: f.Reading.RegistersOffset,
 		Conn: device.ConnConfig{
 			Host:              f.Connection.Host,
 			Port:              f.Connection.Port,

@@ -65,7 +65,7 @@ func New(d *device.Device, st *store.Store, db History) *Poller {
 		store:  st,
 		db:     db,
 		m:      NewMachine(names, d.Poll.Grace),
-		blocks: device.GroupBlocks(d.Variables, d.ProtocolOffset, 125),
+		blocks: device.GroupBlocks(d, 125),
 	}
 }
 
@@ -249,7 +249,7 @@ func (p *Poller) poll() (map[string]float64, []uint16, bool) {
 func (p *Poller) decodeBlock(b device.Block, data []byte, values map[string]float64, raw []uint16) {
 	for _, idx := range b.Vars {
 		v := p.dev.Variables[idx]
-		addr := int(v.Addr) + p.dev.ProtocolOffset
+		addr := int(v.Addr) + p.dev.OffsetFor(v)
 		var val float64
 		var err error
 		if v.FC == 1 || v.FC == 2 {

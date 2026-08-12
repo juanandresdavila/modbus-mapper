@@ -87,7 +87,7 @@ func New(devs []*device.Device) *Store {
 			if v.Type == device.Bool {
 				a := v.Addr
 				if d.Publish.Mode == device.Mirror {
-					a = uint16(int(v.Addr) + d.ProtocolOffset)
+					a = uint16(int(v.Addr) + d.OffsetFor(v))
 				}
 				st.coilAddr[v.Name] = a
 				s.ensureCoils(d.Publish.Unit)[a] = false
@@ -95,7 +95,7 @@ func New(devs []*device.Device) *Store {
 			}
 			var a uint16
 			if d.Publish.Mode == device.Mirror {
-				a = uint16(int(v.Addr) + d.ProtocolOffset)
+				a = uint16(int(v.Addr) + d.OffsetFor(v))
 			} else {
 				a = d.Publish.Base + off
 				off += 2 // todo se publica como Float32

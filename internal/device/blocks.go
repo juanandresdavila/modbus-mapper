@@ -25,18 +25,22 @@ type keyed struct {
 	regs int
 }
 
-// GroupBlocks agrupa las variables en la menor cantidad de lecturas posible.
-// Corta al cambiar de esclavo o de funcion, ante un hueco mayor a maxGap, o al
-// pasarse de maxRegs registros.
-func GroupBlocks(vars []Variable, offset int, maxRegs uint16) []Block {
-	if len(vars) == 0 {
+// GroupBlocks agrupa las variables de d en la menor cantidad de lecturas
+// posible. Corta al cambiar de esclavo o de funcion, ante un hueco mayor a
+// maxGap, o al pasarse de maxRegs registros.
+//
+// Recibe el equipo entero (no solo el slice de variables) porque cada
+// variable puede necesitar un desplazamiento de protocolo distinto segun su
+// espacio de direcciones -- ver Device.OffsetFor.
+func GroupBlocks(d *Device, maxRegs uint16) []Block {
+	if len(d.Variables) == 0 {
 		return nil
 	}
-	items := make([]keyed, 0, len(vars))
-	for i, v := range vars {
+	items := make([]keyed, 0, len(d.Variables))
+	for i, v := range d.Variables {
 		items = append(items, keyed{
 			idx: i, unit: v.Unit, fc: v.FC,
-			addr: int(v.Addr) + offset,
+			addr: int(v.Addr) + d.OffsetFor(v),
 			regs: v.Type.Registers(),
 		})
 	}

@@ -1,0 +1,27 @@
+equipo:
+  nombre: OFFSET-POR-ESPACIO
+  descripcion: >
+    Fixture - coils y holding registers en tablas de fabricante separadas,
+    cada una con su propio desplazamiento. El general (-1) no se usa por
+    ninguna variable: las dos tienen override especifico.
+
+conexion:
+  host: 192.0.2.23
+  puerto: 502
+
+poleo:
+  intervalo: 1s
+
+lectura:
+  offset_protocolo: -1
+  offset_protocolo_bits: -1
+  offset_protocolo_registros: -40000
+
+publicar:
+  unit: 1
+  modo: espejo
+  diagnostico: 41000
+
+variables:
+  - {nombre: Coil1, fc: 1, addr: 10,    tipo: bool}
+  - {nombre: Reg1,  fc: 3, addr: 40048, tipo: uint16}

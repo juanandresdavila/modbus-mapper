@@ -1,0 +1,22 @@
+equipo:
+  nombre: OFFSET-GENERAL
+  descripcion: Fixture - un solo offset general, sin campos por espacio
+
+conexion:
+  host: 192.0.2.22
+  puerto: 502
+
+poleo:
+  intervalo: 1s
+
+lectura:
+  offset_protocolo: -40000
+
+publicar:
+  unit: 1
+  modo: espejo
+  diagnostico: 41000
+
+variables:
+  - {nombre: Coil1, fc: 1, addr: 40010, tipo: bool}
+  - {nombre: Reg1,  fc: 3, addr: 40048, tipo: uint16}

@@ -27,7 +27,7 @@ func PublishedRange(d *device.Device) (lo, hi uint16) {
 		}
 		var a uint16
 		if d.Publish.Mode == device.Mirror {
-			a = uint16(int(v.Addr) + d.ProtocolOffset)
+			a = uint16(int(v.Addr) + d.OffsetFor(v))
 		} else {
 			a = d.Publish.Base + publishOffset(d, v.Name)
 		}
@@ -115,17 +115,22 @@ func ValidateDevice(d *device.Device) error {
 		// conversion a uint16, esa conversion envuelve en silencio y el
 		// gateway termina apuntando a un registro arbitrario del equipo sin
 		// ninguna senal de que algo esta mal.
-		addr := int(v.Addr) + d.ProtocolOffset
+		//
+		// El offset que corresponde depende del espacio de direcciones de
+		// v.FC (ver Device.OffsetFor): puede venir del general o de uno de
+		// los dos especificos por espacio.
+		off := d.OffsetFor(v)
+		addr := int(v.Addr) + off
 		if addr < 0 || addr > 0xFFFF {
 			return fmt.Errorf("%s/%s: la direccion %d mas el offset de protocolo %d da %d, "+
 				"fuera del rango valido de Modbus [0-65535]",
-				d.Name, v.Name, v.Addr, d.ProtocolOffset, addr)
+				d.Name, v.Name, v.Addr, off, addr)
 		}
 		last := addr + v.Type.Registers() - 1
 		if last > 0xFFFF {
 			return fmt.Errorf("%s/%s: la direccion %d mas el offset de protocolo %d ocupa hasta "+
 				"el registro %d (tipo %s, %d registros), fuera del rango valido de Modbus [0-65535]",
-				d.Name, v.Name, v.Addr, d.ProtocolOffset, last, v.Type, v.Type.Registers())
+				d.Name, v.Name, v.Addr, off, last, v.Type, v.Type.Registers())
 		}
 
 		if v.Witness != nil && v.Witness.Min >= v.Witness.Max {
@@ -142,7 +147,7 @@ func ValidateDevice(d *device.Device) error {
 		}
 		var a uint16
 		if d.Publish.Mode == device.Mirror {
-			a = uint16(int(v.Addr) + d.ProtocolOffset)
+			a = uint16(int(v.Addr) + d.OffsetFor(v))
 		} else {
 			a = d.Publish.Base + publishOffset(d, v.Name)
 		}
