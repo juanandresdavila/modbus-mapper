@@ -84,14 +84,22 @@ func (s *Server) apiHealth(w http.ResponseWriter, r *http.Request) {
 	out := []map[string]any{}
 	for _, name := range s.store.Devices() {
 		snap := s.store.Snapshot(name)
+		// Epoch en cero es el centinela de "todavia no se publico ningun
+		// ciclo" (el cero-valor de Snapshot, antes del primer Update). Sin
+		// este chequeo, ese mismo cero-valor coincide con Status ==
+		// StatusOK y un equipo que jamas respondio se reportaria sano: el
+		// caso mas grave para un chequeo externo que depende de este
+		// endpoint para enterarse de que algo dejo (o nunca empezo) de
+		// responder.
+		haveData := snap.Epoch > 0
 		age := int64(-1)
-		if snap.Epoch > 0 {
+		if haveData {
 			age = now - snap.Epoch
 		}
 		item := map[string]any{
 			"equipo":      name,
 			"estado":      snap.Status,
-			"datos_ok":    snap.Status == store.StatusOK,
+			"datos_ok":    haveData && snap.Status == store.StatusOK,
 			"edad_dato_s": age,
 			"ciclo":       snap.Cycle,
 			"fallas":      snap.Failed,

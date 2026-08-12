@@ -13,9 +13,10 @@ import (
 	"github.com/juanandresdavila/modbus-mapper/internal/store"
 )
 
-func buildHandler(t *testing.T) http.Handler {
-	t.Helper()
-	d := &device.Device{
+// ambientDevice es el equipo AMB de pruebas: una sola variable, publicacion
+// compacta, tal como lo usan todos los tests de este paquete.
+func ambientDevice() *device.Device {
+	return &device.Device{
 		Name:    "AMB",
 		Conn:    device.ConnConfig{Host: "h", Port: 502},
 		Poll:    device.PollConfig{Interval: time.Second},
@@ -24,14 +25,47 @@ func buildHandler(t *testing.T) http.Handler {
 			{Name: "TempExterior", FC: 3, Type: device.Float32, Order: device.ABCD, Scale: 1, Units: "C"},
 		},
 	}
-	st := store.New([]*device.Device{d})
-	st.Update("AMB", map[string]float64{"TempExterior": 25.5}, []uint16{1}, 3, time.Now().Unix(), store.StatusOK)
+}
+
+// newStoreAndHandler arma un datastore con el equipo AMB (sin publicar
+// ningun ciclo todavia) y el handler HTTP montado sobre el, para que cada
+// test decida por si mismo que ciclos (si alguno) publicar antes de pegarle
+// al endpoint.
+func newStoreAndHandler(t *testing.T) (*store.Store, http.Handler) {
+	t.Helper()
+	st := store.New([]*device.Device{ambientDevice()})
 	db, err := history.Open(filepath.Join(t.TempDir(), "t.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { db.Close() })
-	return New(st, db, nil).Handler()
+	return st, New(st, db, nil).Handler()
+}
+
+func buildHandler(t *testing.T) http.Handler {
+	t.Helper()
+	st, h := newStoreAndHandler(t)
+	st.Update("AMB", map[string]float64{"TempExterior": 25.5}, []uint16{1}, 3, time.Now().Unix(), store.StatusOK)
+	return h
+}
+
+// salud pega a /api/salud y devuelve la fila del equipo AMB (se asume que es
+// el unico equipo del datastore de prueba).
+func salud(t *testing.T, h http.Handler) map[string]any {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("GET", "/api/salud", nil))
+	if rec.Code != 200 {
+		t.Fatalf("codigo %d", rec.Code)
+	}
+	var out []map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatalf("json invalido: %v", err)
+	}
+	if len(out) != 1 {
+		t.Fatalf("se esperaba un equipo, hubo %d", len(out))
+	}
+	return out[0]
 }
 
 func TestAPIValues(t *testing.T) {
@@ -64,6 +98,49 @@ func TestAPIHealth(t *testing.T) {
 	}
 	if _, ok := out[0]["edad_dato_s"]; !ok {
 		t.Fatal("falta la edad del dato, que es la mitad de cualquier alarma externa sobre este endpoint")
+	}
+}
+
+// TestAPIHealthSinCicloNuncaCompletado cubre el hallazgo del revisor: un
+// equipo que nunca termino un ciclo de poleo (mal configurado desde el
+// arranque, por ejemplo) tiene status.Status en su cero-valor, que es el
+// mismo numero que "todo OK". El endpoint de salud no debe confundir "nunca
+// hubo dato" con "esta sano": es el caso mas grave posible para un chequeo
+// externo que depende de este endpoint para enterarse de que algo no
+// responde.
+func TestAPIHealthSinCicloNuncaCompletado(t *testing.T) {
+	_, h := newStoreAndHandler(t)
+	item := salud(t, h)
+	if item["datos_ok"] != false {
+		t.Fatalf("datos_ok deberia ser false sin ningun ciclo completado: %v", item)
+	}
+	if edad, ok := item["edad_dato_s"].(float64); !ok || int64(edad) != -1 {
+		t.Fatalf("edad_dato_s deberia ser el centinela -1 sin datos: %v", item)
+	}
+}
+
+// TestAPIHealthConCicloExitoso confirma que un equipo con un ciclo bueno
+// reciente si se reporta sano, para que la correccion del caso anterior no
+// termine marcando todo como no-ok.
+func TestAPIHealthConCicloExitoso(t *testing.T) {
+	st, h := newStoreAndHandler(t)
+	st.Update("AMB", map[string]float64{"TempExterior": 25.5}, []uint16{1}, 1, time.Now().Unix(), store.StatusOK)
+	item := salud(t, h)
+	if item["datos_ok"] != true {
+		t.Fatalf("datos_ok deberia ser true con un ciclo OK reciente: %v", item)
+	}
+}
+
+// TestAPIHealthEquipoQueCaeTrasCiclosPrevios cubre el otro extremo: un
+// equipo que si llego a responder pero despues empezo a fallar. Con
+// ciclos previos de por medio, epoch > 0 pero el status ya no es OK.
+func TestAPIHealthEquipoQueCaeTrasCiclosPrevios(t *testing.T) {
+	st, h := newStoreAndHandler(t)
+	st.Update("AMB", map[string]float64{"TempExterior": 25.5}, []uint16{1}, 1, time.Now().Unix(), store.StatusOK)
+	st.Update("AMB", nil, []uint16{0}, 2, time.Now().Unix(), store.StatusUnreachable)
+	item := salud(t, h)
+	if item["datos_ok"] != false {
+		t.Fatalf("datos_ok deberia ser false tras caer, aunque haya habido ciclos previos: %v", item)
 	}
 }
 
