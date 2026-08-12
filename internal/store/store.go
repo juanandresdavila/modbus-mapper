@@ -1,0 +1,250 @@
+// Package store mantiene el mapa unificado en memoria que consumen el servidor
+// Modbus, el HTTP y la historia.
+package store
+
+import (
+	"sync"
+
+	"github.com/juanandresdavila/modbus-mapper/internal/device"
+)
+
+type Status uint16
+
+const (
+	StatusOK          Status = 0
+	StatusPartial     Status = 1
+	StatusTotal       Status = 2
+	StatusUnreachable Status = 3
+)
+
+// Snapshot es una foto consistente del estado de un equipo.
+type Snapshot struct {
+	Device string
+	Values map[string]float64
+	Mask   []uint16
+	Cycle  uint16
+	Epoch  int64
+	Status Status
+	Failed int
+}
+
+type devState struct {
+	dev *device.Device
+	// holdingAddr da, por nombre de variable, la direccion publicada.
+	holdingAddr map[string]uint16
+	coilAddr    map[string]uint16
+	values      map[string]float64
+	mask        []uint16
+	cycle       uint16
+	epoch       int64
+	status      Status
+	failed      int
+}
+
+// Store es el mapa unificado en memoria. Los pollers escriben con Update, y
+// el servidor Modbus, el panel HTTP y la historia leen con Snapshot,
+// ReadHolding y ReadCoils. Pensado para muchos lectores concurrentes y un
+// solo escritor por equipo (el poller de ese equipo).
+type Store struct {
+	mu   sync.RWMutex
+	devs map[string]*devState
+	// holding[unit][addr] y coils[unit][addr]: mapas dispersos, porque en modo
+	// espejo las direcciones pueden ser ralas (un equipo puede publicar recien
+	// desde 40000+).
+	holding map[byte]map[uint16]uint16
+	coils   map[byte]map[uint16]bool
+}
+
+// New arma el datastore y reserva de antemano todas las direcciones que cada
+// equipo va a publicar (variables + bloque de diagnostico), asi ReadHolding y
+// ReadCoils pueden distinguir "direccion no mapeada" de "direccion mapeada
+// pero sin dato todavia".
+func New(devs []*device.Device) *Store {
+	s := &Store{
+		devs:    map[string]*devState{},
+		holding: map[byte]map[uint16]uint16{},
+		coils:   map[byte]map[uint16]bool{},
+	}
+	for _, d := range devs {
+		st := &devState{
+			dev:         d,
+			holdingAddr: map[string]uint16{},
+			coilAddr:    map[string]uint16{},
+			values:      map[string]float64{},
+			mask:        make([]uint16, maskRegs(len(d.Variables))),
+		}
+		var off uint16
+		for _, v := range d.Variables {
+			if v.Type == device.Bool {
+				a := v.Addr
+				if d.Publish.Mode == device.Mirror {
+					a = uint16(int(v.Addr) + d.ProtocolOffset)
+				}
+				st.coilAddr[v.Name] = a
+				s.ensureCoils(d.Publish.Unit)[a] = false
+				continue
+			}
+			var a uint16
+			if d.Publish.Mode == device.Mirror {
+				a = uint16(int(v.Addr) + d.ProtocolOffset)
+			} else {
+				a = d.Publish.Base + off
+				off += 2 // todo se publica como Float32
+			}
+			st.holdingAddr[v.Name] = a
+			h := s.ensureHolding(d.Publish.Unit)
+			h[a], h[a+1] = 0, 0
+		}
+		// Reservar el bloque de diagnostico.
+		h := s.ensureHolding(d.Publish.Unit)
+		for i := uint16(0); i < 6+uint16(len(st.mask))-1; i++ {
+			h[d.Publish.Diag+i] = 0
+		}
+		s.devs[d.Name] = st
+	}
+	return s
+}
+
+// maskRegs es la cantidad de registros de 16 bits que hacen falta para la
+// mascara de validez de n variables (un bit por variable).
+func maskRegs(n int) int {
+	if n <= 0 {
+		return 1
+	}
+	return (n + 15) / 16
+}
+
+func (s *Store) ensureHolding(unit byte) map[uint16]uint16 {
+	if s.holding[unit] == nil {
+		s.holding[unit] = map[uint16]uint16{}
+	}
+	return s.holding[unit]
+}
+
+func (s *Store) ensureCoils(unit byte) map[uint16]bool {
+	if s.coils[unit] == nil {
+		s.coils[unit] = map[uint16]bool{}
+	}
+	return s.coils[unit]
+}
+
+// Update publica un ciclo completo de un equipo. Las variables ausentes en
+// values conservan su ultimo valor bueno: nunca se publica 0 ni NaN ante falla,
+// la validez se senala en la mascara.
+func (s *Store) Update(devName string, values map[string]float64, mask []uint16,
+	cycle uint16, epoch int64, st Status) {
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ds := s.devs[devName]
+	if ds == nil {
+		return
+	}
+	h := s.ensureHolding(ds.dev.Publish.Unit)
+	c := s.ensureCoils(ds.dev.Publish.Unit)
+
+	for name, v := range values {
+		ds.values[name] = v
+		if a, ok := ds.holdingAddr[name]; ok {
+			regs := device.EncodeFloat32(v)
+			h[a], h[a+1] = regs[0], regs[1]
+		}
+		if a, ok := ds.coilAddr[name]; ok {
+			c[a] = v != 0
+		}
+	}
+	copy(ds.mask, mask)
+	ds.cycle, ds.epoch, ds.status = cycle, epoch, st
+
+	ds.failed = 0
+	for i := range ds.dev.Variables {
+		if i/16 < len(ds.mask) && ds.mask[i/16]&(1<<(i%16)) == 0 {
+			ds.failed++
+		}
+	}
+
+	// Bloque de diagnostico. El orden de los primeros cuatro registros es un
+	// contrato: epoch(+0,+1), mascara(+2), ciclo(+3). Los campos nuevos crecen
+	// hacia adelante para no mover nada de lo que ya este leyendo un cliente.
+	d := ds.dev.Publish.Diag
+	h[d] = uint16(epoch >> 16)
+	h[d+1] = uint16(epoch & 0xFFFF)
+	h[d+2] = ds.mask[0]
+	h[d+3] = cycle
+	h[d+4] = uint16(ds.failed)
+	h[d+5] = uint16(st)
+	for i := 1; i < len(ds.mask); i++ {
+		h[d+5+uint16(i)] = ds.mask[i]
+	}
+}
+
+// Snapshot devuelve una foto consistente del estado de un equipo. Si el
+// nombre no existe, devuelve el cero-valor con Device seteado (sin panic).
+func (s *Store) Snapshot(devName string) Snapshot {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	ds := s.devs[devName]
+	if ds == nil {
+		return Snapshot{Device: devName}
+	}
+	vals := make(map[string]float64, len(ds.values))
+	for k, v := range ds.values {
+		vals[k] = v
+	}
+	mask := append([]uint16(nil), ds.mask...)
+	return Snapshot{
+		Device: devName, Values: vals, Mask: mask, Cycle: ds.cycle,
+		Epoch: ds.epoch, Status: ds.status, Failed: ds.failed,
+	}
+}
+
+// Devices lista los nombres de los equipos que conoce el datastore.
+func (s *Store) Devices() []string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]string, 0, len(s.devs))
+	for n := range s.devs {
+		out = append(out, n)
+	}
+	return out
+}
+
+// ReadHolding sirve al servidor Modbus. Devuelve false si alguna direccion del
+// rango no esta mapeada, para que el servidor conteste excepcion 2 en vez de
+// devolver ceros que el SCADA tomaria por datos.
+func (s *Store) ReadHolding(unit byte, addr, count uint16) ([]uint16, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	h := s.holding[unit]
+	if h == nil {
+		return nil, false
+	}
+	out := make([]uint16, count)
+	for i := uint16(0); i < count; i++ {
+		v, ok := h[addr+i]
+		if !ok {
+			return nil, false
+		}
+		out[i] = v
+	}
+	return out, true
+}
+
+// ReadCoils es el equivalente de ReadHolding para coils (FC01).
+func (s *Store) ReadCoils(unit byte, addr, count uint16) ([]bool, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	c := s.coils[unit]
+	if c == nil {
+		return nil, false
+	}
+	out := make([]bool, count)
+	for i := uint16(0); i < count; i++ {
+		v, ok := c[addr+i]
+		if !ok {
+			return nil, false
+		}
+		out[i] = v
+	}
+	return out, true
+}
