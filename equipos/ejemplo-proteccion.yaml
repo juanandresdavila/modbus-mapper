@@ -1,0 +1,60 @@
+equipo:
+  nombre: PROT
+  descripcion: >
+    Equipo de ejemplo: rele de proteccion ficticio con muchas variables,
+    coils ademas de holding registers, direcciones de fabricante en el
+    rango 40000+, sin gracia y con limite de conexiones por minuto.
+
+conexion:
+  host: 192.0.2.11
+  puerto: 502
+  timeout: 3s
+  reintentos: 0
+  # equipos asi no toleran el churn de conexiones: abrir y cerrar sin
+  # descanso puede dejarlos rechazando Modbus un buen rato
+  conexiones_por_minuto_max: 6
+  backoff: {inicial: 5s, maximo: 5m}
+
+poleo:
+  intervalo: 5s
+  gracia: 0s
+  watchdog: 120s
+
+lectura:
+  offset_protocolo: -40000   # HRF40048 -> registro 48, convencion del fabricante
+
+publicar:
+  unit: 1
+  modo: espejo
+  diagnostico: 41000
+
+variables:
+  # Coils de estado. offset_protocolo es unico por equipo y se le suma a la
+  # direccion de CUALQUIER variable (lo aplican por igual validate.go,
+  # poller.go y store.go), sea coil u holding register: por eso estos coils
+  # tambien llevan la base 40000, aunque el fabricante los numere aparte de
+  # los holding registers. Los de comando (apertura/cierre del interruptor,
+  # direcciones 40001-40003) NO se declaran: este gateway no escribe, y
+  # tampoco los queremos publicados.
+  - {nombre: EstadoDisyuntor,        fc: 1, addr: 40010, tipo: bool}
+  - {nombre: AlarmaGeneral,          fc: 1, addr: 40011, tipo: bool}
+  - {nombre: AlarmaSobrecorriente,   fc: 1, addr: 40012, tipo: bool}
+  - {nombre: AlarmaSobretemperatura, fc: 1, addr: 40013, tipo: bool}
+  - {nombre: BloqueoRearme,          fc: 1, addr: 40014, tipo: bool}
+  - {nombre: ModoRemoto,             fc: 1, addr: 40015, tipo: bool}
+  - {nombre: FallaComunicacionCampo, fc: 1, addr: 40016, tipo: bool}
+  - {nombre: ProteccionActiva,       fc: 1, addr: 40017, tipo: bool}
+  # Holding registers, dos por variable (float32).
+  - {nombre: Frecuencia,          fc: 3, addr: 40048, tipo: float32, orden: ABCD, unidad: Hz,
+     testigo: {min: 45, max: 55}}
+  - {nombre: TensionL1,           fc: 3, addr: 40050, tipo: float32, orden: ABCD, unidad: V}
+  - {nombre: TensionL2,           fc: 3, addr: 40052, tipo: float32, orden: ABCD, unidad: V}
+  - {nombre: TensionL3,           fc: 3, addr: 40054, tipo: float32, orden: ABCD, unidad: V}
+  - {nombre: CorrienteL1,         fc: 3, addr: 40056, tipo: float32, orden: ABCD, unidad: A}
+  - {nombre: CorrienteL2,         fc: 3, addr: 40058, tipo: float32, orden: ABCD, unidad: A}
+  - {nombre: CorrienteL3,         fc: 3, addr: 40060, tipo: float32, orden: ABCD, unidad: A}
+  - {nombre: PotenciaActiva,      fc: 3, addr: 40062, tipo: float32, orden: ABCD, unidad: kW}
+  - {nombre: PotenciaReactiva,    fc: 3, addr: 40064, tipo: float32, orden: ABCD, unidad: kVAR}
+  - {nombre: FactorPotencia,      fc: 3, addr: 40066, tipo: float32, orden: ABCD}
+  - {nombre: TemperaturaTrafo,    fc: 3, addr: 40068, tipo: float32, orden: ABCD, unidad: C}
+  - {nombre: TemperaturaAmbiente, fc: 3, addr: 40070, tipo: float32, orden: ABCD, unidad: C}
