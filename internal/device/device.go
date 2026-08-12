@@ -16,7 +16,7 @@ type Range struct {
 type Variable struct {
 	Name    string
 	Unit    byte   // esclavo Modbus; si es 0 se usa el del equipo
-	FC      byte   // 1 (coils), 3 (holding) o 4 (input)
+	FC      byte   // 1 (coils), 2 (entradas discretas), 3 (holding) o 4 (input)
 	Addr    uint16 // direccion tal como la da el fabricante
 	Type    DataType
 	Order   ByteOrder

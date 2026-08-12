@@ -35,6 +35,21 @@ func TestValidateRejectsWriteFunction(t *testing.T) {
 	}
 }
 
+// El resto del codigo (device.isBitFunction, poller.decodeBlock, el
+// servidor Modbus y el store) ya tratan fc=2 (entradas discretas) como
+// espacio de bits legitimo -- offset_protocolo_bits las documenta
+// explicitamente como cubiertas. Pero ValidateDevice todavia no las
+// aceptaba: ningun YAML podia declarar una variable de ese tipo. Hoy es
+// codigo muerto que hay que activar.
+func TestValidateAcceptsDiscreteInputFunction(t *testing.T) {
+	d := validDevice("AMB", 1, 0, 30)
+	d.Variables[0].FC = 2
+	d.Variables[0].Type = device.Bool
+	if err := ValidateDevice(d); err != nil {
+		t.Fatalf("fc=2 (entradas discretas) tiene que ser una funcion valida: %v", err)
+	}
+}
+
 func TestValidateRejectsUnknownType(t *testing.T) {
 	d := validDevice("AMB", 1, 0, 30)
 	d.Variables[0].Type = "float64"
@@ -84,6 +99,59 @@ func TestValidateSetRejectsDuplicateNames(t *testing.T) {
 	b := validDevice("AMB", 2, 0, 30)
 	if err := ValidateSet([]*device.Device{a, b}); err == nil {
 		t.Fatal("dos equipos con el mismo nombre tienen que dar error")
+	}
+}
+
+// --- Choques en el espacio de coils entre equipos que comparten unit ---
+//
+// PublishedRange (arriba) ignora los bool a proposito: viven en el espacio
+// de coils del store, separado del de holding registers. Pero ValidateSet
+// nunca chequeaba ESE espacio: dos equipos con el mismo unit y coils en la
+// misma direccion pasaban la validacion y en tiempo de ejecucion se pisaban
+// en silencio -- el mismo mapa de coils del store, un valor perfectamente
+// plausible tapando al otro. Con offsets por espacio (bits/registros) este
+// caso quedo mucho mas alcanzable: antes un unico offset movia coils y
+// registros juntos, ahora se numeran de forma independiente.
+//
+// coilDevice arma un equipo minimo con un solo coil, en modo espejo (para
+// poder mover su direccion publicada con el offset de protocolo, igual que
+// ejemplo-proteccion.yaml). diag va lejos de cualquier addr de coil de estos
+// tests para que el choque de holding registers (ya cubierto arriba) no
+// tape al de coils que cada test quiere ejercitar.
+func coilDevice(name string, unit byte, coilAddr, diag uint16) *device.Device {
+	return &device.Device{
+		Name:    name,
+		Conn:    device.ConnConfig{Host: "192.0.2.1", Port: 502, Timeout: time.Second},
+		Poll:    device.PollConfig{Interval: time.Second, Watchdog: time.Minute},
+		Publish: device.PublishConfig{Unit: unit, Mode: device.Mirror, Diag: diag},
+		Variables: []device.Variable{
+			{Name: "Coil", FC: 1, Addr: coilAddr, Type: device.Bool, Order: device.ABCD, Scale: 1},
+		},
+	}
+}
+
+func TestValidateSetDetectsCoilCollisionBetweenDevices(t *testing.T) {
+	a := coilDevice("A", 1, 10, 100)
+	b := coilDevice("B", 1, 10, 200) // mismo coil, distinto bloque de diagnostico
+	err := ValidateSet([]*device.Device{a, b})
+	if err == nil || !strings.Contains(err.Error(), "A") || !strings.Contains(err.Error(), "B") {
+		t.Fatalf("se esperaba choque de coils entre A y B, hubo: %v", err)
+	}
+}
+
+func TestValidateSetAllowsSeparateCoilsSameUnit(t *testing.T) {
+	a := coilDevice("A", 1, 10, 100)
+	b := coilDevice("B", 1, 20, 200)
+	if err := ValidateSet([]*device.Device{a, b}); err != nil {
+		t.Fatalf("coils en direcciones distintas no se tienen que pisar: %v", err)
+	}
+}
+
+func TestValidateSetAllowsSameCoilAddressOnDifferentUnit(t *testing.T) {
+	a := coilDevice("A", 1, 10, 100)
+	b := coilDevice("B", 2, 10, 100) // mismo addr de coil, pero unit distinto: no compiten
+	if err := ValidateSet([]*device.Device{a, b}); err != nil {
+		t.Fatalf("unidades distintas no se pisan aunque el coil coincida: %v", err)
 	}
 }
 

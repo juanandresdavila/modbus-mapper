@@ -17,7 +17,8 @@ func diagRegs(n int) uint16 {
 }
 
 // PublishedRange devuelve el rango de holding registers que ocupa el equipo,
-// incluido su bloque de diagnostico.
+// incluido su bloque de diagnostico. No incluye coils: viven en un espacio
+// de direcciones completamente distinto -- ver PublishedCoilRange.
 func PublishedRange(d *device.Device) (lo, hi uint16) {
 	lo, hi = d.Publish.Diag, d.Publish.Diag+diagRegs(len(d.Variables))
 	first := true
@@ -40,6 +41,44 @@ func PublishedRange(d *device.Device) (lo, hi uint16) {
 		lo, hi = min16(lo, a), max16(hi, b)
 	}
 	return lo, hi
+}
+
+// PublishedCoilRange devuelve el rango de coils que ocupa el equipo en el
+// espacio de bits. A diferencia de PublishedRange, aca no hay bloque de
+// diagnostico (vive en holding registers): el rango es puramente el de las
+// variables bool. Un equipo sin ningun coil devuelve el rango vacio [0,0),
+// que por construccion nunca se superpone con ningun otro rango (vacio o
+// no) -- asi ValidateSet no necesita un caso especial para "sin coils".
+func PublishedCoilRange(d *device.Device) (lo, hi uint16) {
+	first := true
+	for _, v := range d.Variables {
+		if v.Type != device.Bool {
+			continue
+		}
+		a := coilAddr(d, v)
+		b := a + 1 // un coil es un bit: nunca ocupa mas de una direccion
+		if first {
+			lo, hi = a, b
+			first = false
+			continue
+		}
+		lo, hi = min16(lo, a), max16(hi, b)
+	}
+	return lo, hi
+}
+
+// coilAddr replica la direccion que Store.New() le asigna a un coil (ver
+// internal/store/store.go): en modo espejo, la direccion cruda del
+// fabricante mas el offset de protocolo que le corresponda (bits, coils y
+// entradas discretas comparten un unico mapa de coils en tiempo de
+// ejecucion -- ver Store.ReadCoils y el servidor Modbus, que atiende FC01 y
+// FC02 desde la misma fuente); en modo compacto, la direccion cruda tal
+// cual, sin reempacar contigua como los holding registers.
+func coilAddr(d *device.Device, v device.Variable) uint16 {
+	if d.Publish.Mode == device.Mirror {
+		return uint16(int(v.Addr) + d.OffsetFor(v))
+	}
+	return v.Addr
 }
 
 // publishOffset da el desplazamiento de una variable en modo compacto: las
@@ -88,7 +127,7 @@ func ValidateDevice(d *device.Device) error {
 		seen[v.Name] = true
 
 		switch v.FC {
-		case 1, 3, 4:
+		case 1, 2, 3, 4:
 		case 5, 6, 15, 16:
 			return fmt.Errorf("%s/%s: la funcion %d es de escritura y este programa "+
 				"no escribe nunca (los coils de comando abren interruptores)", d.Name, v.Name, v.FC)
@@ -161,7 +200,13 @@ func ValidateDevice(d *device.Device) error {
 }
 
 // ValidateSet valida el conjunto: nombres unicos y sin choques de direcciones
-// entre equipos que comparten unit ID.
+// entre equipos que comparten unit ID, en los dos espacios independientes
+// (holding/input registers y coils/entradas discretas). Los dos se chequean
+// por separado -- PublishedRange y PublishedCoilRange -- porque son
+// independientes en el protocolo: un par de equipos puede tener los
+// registros bien separados y los coils encimados, o al reves, y un unico
+// rango combinado daria falsos positivos en el primer caso y falsos
+// negativos en el segundo.
 func ValidateSet(devs []*device.Device) error {
 	names := map[string]bool{}
 	for _, d := range devs {
@@ -182,6 +227,13 @@ func ValidateSet(devs []*device.Device) error {
 				return fmt.Errorf("%s (%d-%d) y %s (%d-%d) se pisan en el unit %d: "+
 					"cambia la base de alguno de los dos",
 					a.Name, aLo, aHi-1, b.Name, bLo, bHi-1, a.Publish.Unit)
+			}
+			aCoilLo, aCoilHi := PublishedCoilRange(a)
+			bCoilLo, bCoilHi := PublishedCoilRange(b)
+			if aCoilLo < bCoilHi && bCoilLo < aCoilHi {
+				return fmt.Errorf("%s (%d-%d) y %s (%d-%d) se pisan en los coils del unit %d: "+
+					"cambia la direccion de los coils de alguno de los dos",
+					a.Name, aCoilLo, aCoilHi-1, b.Name, bCoilLo, bCoilHi-1, a.Publish.Unit)
 			}
 		}
 	}
