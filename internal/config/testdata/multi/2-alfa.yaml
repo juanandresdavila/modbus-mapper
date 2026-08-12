@@ -1,0 +1,14 @@
+equipo:
+  nombre: EQUIPO-ALFA
+  descripcion: Fixture de LoadDir - alfa
+
+conexion:
+  host: 192.0.2.22
+  puerto: 502
+
+poleo:
+  intervalo: 1s
+
+publicar:
+  unit: 2
+  modo: compacto

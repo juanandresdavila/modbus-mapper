@@ -1,0 +1,14 @@
+equipo:
+  nombre: EQUIPO-ECHO
+  descripcion: Fixture de LoadDir - echo
+
+conexion:
+  host: 192.0.2.21
+  puerto: 502
+
+poleo:
+  intervalo: 1s
+
+publicar:
+  unit: 1
+  modo: compacto

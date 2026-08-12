@@ -1,0 +1,14 @@
+equipo:
+  nombre: EQUIPO-BUENO
+  descripcion: Fixture de LoadDir - equipo valido
+
+conexion:
+  host: 192.0.2.31
+  puerto: 502
+
+poleo:
+  intervalo: 1s
+
+publicar:
+  unit: 1
+  modo: compacto

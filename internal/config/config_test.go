@@ -1,6 +1,7 @@
 package config
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -54,5 +55,57 @@ func TestLoadDeviceWitness(t *testing.T) {
 func TestLoadDeviceMissingFile(t *testing.T) {
 	if _, err := LoadDevice("testdata/no-existe.yaml"); err == nil {
 		t.Fatal("un archivo inexistente tiene que dar error")
+	}
+}
+
+// testdata/multi/ tiene tres equipos cuyo nombre de archivo no coincide con
+// el orden alfabetico de su campo "nombre" (1-echo, 2-alfa, 3-bravo), a
+// proposito: si LoadDir devolviera el orden de "nombre" en lugar del orden
+// de archivo, estos tests lo detectarian.
+
+func TestLoadDirReturnsAllDevices(t *testing.T) {
+	devs, err := LoadDir("testdata/multi")
+	if err != nil {
+		t.Fatalf("error cargando directorio: %v", err)
+	}
+	if len(devs) != 3 {
+		t.Fatalf("se esperaban 3 equipos, hubo %d", len(devs))
+	}
+}
+
+func TestLoadDirAlphabeticalOrder(t *testing.T) {
+	devs, err := LoadDir("testdata/multi")
+	if err != nil {
+		t.Fatalf("error cargando directorio: %v", err)
+	}
+	// Orden esperado: el de los nombres de archivo (1-echo, 2-alfa, 3-bravo),
+	// no el alfabetico de los nombres de equipo.
+	want := []string{"EQUIPO-ECHO", "EQUIPO-ALFA", "EQUIPO-BRAVO"}
+	if len(devs) != len(want) {
+		t.Fatalf("se esperaban %d equipos, hubo %d", len(want), len(devs))
+	}
+	for i, nombre := range want {
+		if devs[i].Name != nombre {
+			t.Errorf("posicion %d: se esperaba %q, hubo %q", i, nombre, devs[i].Name)
+		}
+	}
+}
+
+func TestLoadDirEmptyDirectory(t *testing.T) {
+	dir := t.TempDir() // existe pero no tiene ningun .yaml
+	if _, err := LoadDir(dir); err == nil {
+		t.Fatal("un directorio sin YAML tiene que dar error, no una lista vacia")
+	}
+}
+
+func TestLoadDirPropagatesFileError(t *testing.T) {
+	// testdata/con-error/2-malo.yaml tiene un campo desconocido a proposito
+	// (KnownFields la rechaza); testdata/con-error/1-bueno.yaml es valido.
+	_, err := LoadDir("testdata/con-error")
+	if err == nil {
+		t.Fatal("un YAML invalido en el directorio tiene que hacer fallar LoadDir")
+	}
+	if !strings.Contains(err.Error(), "2-malo.yaml") {
+		t.Fatalf("el error tiene que nombrar el archivo que fallo: %v", err)
 	}
 }

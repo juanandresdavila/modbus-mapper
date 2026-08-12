@@ -1,0 +1,15 @@
+equipo:
+  nombre: EQUIPO-MALO
+  descripcion: Fixture de LoadDir - campo desconocido a proposito
+
+conexion:
+  host: 192.0.2.32
+  puerto: 502
+  campo_inexistente: true
+
+poleo:
+  intervalo: 1s
+
+publicar:
+  unit: 2
+  modo: compacto

@@ -131,7 +131,7 @@ func LoadDevice(path string) (*device.Device, error) {
 func LoadDir(dir string) ([]*device.Device, error) {
 	paths, err := filepath.Glob(filepath.Join(dir, "*.yaml"))
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("listando %s: %w", dir, err)
 	}
 	sort.Strings(paths)
 	if len(paths) == 0 {

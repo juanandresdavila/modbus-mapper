@@ -1,0 +1,14 @@
+equipo:
+  nombre: EQUIPO-BRAVO
+  descripcion: Fixture de LoadDir - bravo
+
+conexion:
+  host: 192.0.2.23
+  puerto: 502
+
+poleo:
+  intervalo: 1s
+
+publicar:
+  unit: 3
+  modo: compacto
