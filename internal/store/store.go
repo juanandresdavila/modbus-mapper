@@ -73,6 +73,14 @@ func New(devs []*device.Device) *Store {
 			coilAddr:    map[string]uint16{},
 			values:      map[string]float64{},
 			mask:        make([]uint16, maskRegs(len(d.Variables))),
+			// Un equipo recien creado todavia no completo ningun ciclo de
+			// poleo (y puede no completarlo nunca, si esta mal configurado).
+			// El cero-valor de Status coincide numericamente con StatusOK,
+			// asi que sin esto el bloque de diagnostico Modbus -- el canal
+			// que consume el SCADA -- publicaria "todo bien" para un equipo
+			// que jamas respondio. Arranca en StatusUnreachable, que es la
+			// verdad hasta el primer Update.
+			status: StatusUnreachable,
 		}
 		var off uint16
 		for _, v := range d.Variables {
@@ -96,11 +104,12 @@ func New(devs []*device.Device) *Store {
 			h := s.ensureHolding(d.Publish.Unit)
 			h[a], h[a+1] = 0, 0
 		}
-		// Reservar el bloque de diagnostico.
-		h := s.ensureHolding(d.Publish.Unit)
-		for i := uint16(0); i < 6+uint16(len(st.mask))-1; i++ {
-			h[d.Publish.Diag+i] = 0
-		}
+		// Reservar y escribir el bloque de diagnostico inicial. Se delega en
+		// writeDiag (el mismo camino que usa Update) en vez de zonificar los
+		// registros a mano, para que este tercer punto de escritura del
+		// bloque de diagnostico no pueda divergir del layout real: ver el
+		// comentario de writeDiag.
+		s.writeDiag(st)
 		s.devs[d.Name] = st
 	}
 	return s

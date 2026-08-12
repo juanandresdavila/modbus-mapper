@@ -211,6 +211,53 @@ func TestCorrectLengthMaskStillWorks(t *testing.T) {
 	}
 }
 
+// Un equipo recien creado, antes de cualquier Update, tiene que publicar
+// Unreachable -- no el cero-valor de Status, que numericamente coincide con
+// StatusOK y le mentiria a un chequeo externo sobre un equipo que todavia no
+// completo ningun ciclo (o que jamas lo va a completar, si esta mal
+// configurado). Cubre tanto lo que devuelve el datastore (Snapshot) como el
+// bloque de diagnostico que se publica por Modbus, que es el canal que
+// consume el SCADA.
+func TestNewDeviceStartsUnreachable(t *testing.T) {
+	d := ambientDevice()
+	s := New([]*device.Device{d})
+
+	snap := s.Snapshot("AMB")
+	if snap.Status != StatusUnreachable {
+		t.Fatalf("un equipo recien creado tiene que arrancar Unreachable, hubo %v", snap.Status)
+	}
+
+	// Bloque de diagnostico de ambientDevice: Diag=10, estado en Diag+5=15.
+	regs, ok := s.ReadHolding(1, 15, 1)
+	if !ok {
+		t.Fatal("no se pudo leer el bloque de diagnostico")
+	}
+	if Status(regs[0]) != StatusUnreachable {
+		t.Fatalf("el estado en el bloque de diagnostico tiene que ser Unreachable, hubo %d", regs[0])
+	}
+}
+
+// El fix del arranque en Unreachable no puede dejar al equipo pegado ahi: un
+// ciclo bueno tiene que sacarlo de ese estado igual que antes.
+func TestDeviceLeavesUnreachableAfterGoodCycle(t *testing.T) {
+	d := ambientDevice()
+	s := New([]*device.Device{d})
+	s.Update("AMB", map[string]float64{"TempExterior": 25.5}, []uint16{0x1F}, 1, 1755000000, StatusOK)
+
+	snap := s.Snapshot("AMB")
+	if snap.Status != StatusOK {
+		t.Fatalf("tras un ciclo OK el estado tiene que quedar OK, hubo %v", snap.Status)
+	}
+
+	regs, ok := s.ReadHolding(1, 15, 1)
+	if !ok {
+		t.Fatal("no se pudo leer el bloque de diagnostico")
+	}
+	if Status(regs[0]) != StatusOK {
+		t.Fatalf("el bloque de diagnostico tiene que reflejar el estado OK, hubo %d", regs[0])
+	}
+}
+
 // TestConcurrentAccess ejercita el patron real de uso: un poller escribe con
 // Update mientras el servidor Modbus, el panel HTTP y la historia leen al
 // mismo tiempo. Los demas tests corren en un solo goroutine y no le dan a
