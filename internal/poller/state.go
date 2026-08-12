@@ -130,6 +130,34 @@ func (m *Machine) Step(ts time.Time, raw []uint16) ([]uint16, []Event) {
 			for _, v := range failedNow {
 				m.outageVars[v] = true
 			}
+
+			// Rescate: el acumulador de microcorte puede traer variables que
+			// ya se habian recuperado (su bit esta bien de nuevo) y que no
+			// forman parte del corte que se abre ahora. Si se descartaran
+			// junto con el resto del acumulador esa evidencia se perderia
+			// sin dejar rastro. Si en cambio TODO lo acumulado es la
+			// variable que escala, no hay nada que rescatar: eso ya lo
+			// cubre el corte retroactivo (caso de TestEscalationDoesNotCountAsMicrocut).
+			var rescued []string
+			for i, name := range m.names {
+				if m.microVars[name] && !m.outageVars[name] && m.failSince[i].IsZero() {
+					rescued = append(rescued, name)
+				}
+			}
+			if len(rescued) > 0 {
+				m.microcuts++
+				events = append(events, Event{
+					Kind: Microcut, Start: m.microSince, End: ts,
+					Vars: rescued, Cycles: m.microCycles,
+				})
+			}
+
+			// El microcorte rescatado (si lo hay) se emite ANTES que la
+			// apertura del corte: microSince marca el primer ciclo de esta
+			// racha de fallas (de cualquier variable), asi que siempre es
+			// anterior o igual al inicio retroactivo del corte recien
+			// calculado. Devolverlos en ese orden hace que la secuencia de
+			// eventos se lea en el mismo orden en que ocurrieron los hechos.
 			events = append(events, Event{
 				Kind: OutageOpened, Start: start, Vars: m.ordered(m.outageVars),
 				Cycles: 1, Total: len(failedNow) == len(m.names),
