@@ -1,0 +1,26 @@
+equipo:
+  nombre: EJEMPLO
+  descripcion: Equipo de prueba minimo
+
+conexion:
+  host: 192.0.2.10
+  puerto: 502
+  timeout: 2s
+  reintentos: 0
+
+poleo:
+  intervalo: 1s
+  gracia: 5s
+  watchdog: 60s
+
+publicar:
+  unit: 1
+  modo: compacto
+  base: 0
+  diagnostico: 30
+
+variables:
+  - {nombre: TempExterior, unit: 10, fc: 3, addr: 1,   tipo: int16,   escala: 0.01, unidad: C}
+  - {nombre: Irradiancia,  unit: 11, fc: 3, addr: 100, tipo: float32, orden: ABCD,  unidad: W/m2}
+  - {nombre: Frecuencia,   unit: 12, fc: 3, addr: 48,  tipo: float32, orden: ABCD,  unidad: Hz,
+     testigo: {min: 45, max: 55}}
