@@ -33,6 +33,15 @@ type Outage struct {
 	Cycles    int    `json:"ciclos"`
 }
 
+// var _ poller.History = (*DB)(nil) confirma en tiempo de compilacion que DB
+// satisface la interfaz que internal/poller declara para su dependencia de
+// persistencia (Heartbeat, RecordEvent, RecordEvidence, DetectGap). No hace
+// falta declararlo del lado de poller -- la satisfaccion de interfaces en Go
+// es estructural -- pero dejarlo aca, del lado que si puede importar el otro
+// paquete sin formar un ciclo, avisa en el build si algun cambio de firma
+// rompe silenciosamente el contrato.
+var _ poller.History = (*DB)(nil)
+
 type DB struct {
 	sql *sql.DB
 
