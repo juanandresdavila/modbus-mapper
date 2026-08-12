@@ -50,9 +50,9 @@ type Poller struct {
 	conn        mbtcp.Conn
 	lastGood    time.Time
 	backoff     time.Duration
+	nextAttempt time.Time   // en cero: sin postergacion, se puede intentar ya
 	connTimes   []time.Time // para conexiones_por_minuto_max
 	cycle       uint16
-	witnessDone bool
 }
 
 func New(d *device.Device, st *store.Store, db History) *Poller {
@@ -106,19 +106,33 @@ func (p *Poller) Run(ctx context.Context) {
 
 // oneCycle nunca puede entrar en panico hacia arriba: si esta goroutine
 // muriera, el proceso seguiria vivo publicando el ultimo valor bueno para
-// siempre — exactamente el bug que motivo esta reescritura.
+// siempre — exactamente el bug que motivo esta reescritura. Por la misma
+// razon, un panico recuperado a mitad de ciclo tampoco puede dejar el store
+// tal cual estaba (que puede ser OK del ultimo ciclo bueno): ver
+// markUnreliable.
 func (p *Poller) oneCycle() {
 	defer func() {
 		if r := recover(); r != nil {
 			slog.Error("panico en el ciclo de poleo, se continua", "equipo", p.dev.Name, "panico", r)
+			p.markUnreliable()
 		}
 	}()
 
 	ts := time.Now()
-	values, raw, unreachable := p.poll()
 
-	eff, events := p.m.Step(ts, raw)
+	// p.cycle y Cycles se cuentan aca, antes de tocar la red o decodificar
+	// nada: son la señal de "el poleo sigue vivo" (Stats().Cycles, ya
+	// usada por TestCycleKeepsAdvancingWhileDeviceIsDown), y tienen que
+	// avanzar aunque el resto del ciclo entre en panico. Si se calcularan
+	// mas abajo, un panico deterministico los dejaria congelados para
+	// siempre igual que el estado del store.
 	p.cycle++
+	p.mu.Lock()
+	p.stats.Cycles++
+	p.mu.Unlock()
+
+	values, raw, unreachable := p.poll()
+	eff, events := p.m.Step(ts, raw)
 
 	st := store.StatusOK
 	switch {
@@ -131,7 +145,6 @@ func (p *Poller) oneCycle() {
 	}
 
 	p.mu.Lock()
-	p.stats.Cycles++
 	if allOnes(raw, len(p.dev.Variables)) {
 		p.stats.FullOK++
 	}
@@ -171,6 +184,25 @@ func (p *Poller) oneCycle() {
 			slog.Info("microcorte absorbido", "equipo", p.dev.Name, "variables", ev.Vars)
 		}
 	}
+}
+
+// markUnreliable publica el equipo como no confiable tras un panico
+// recuperado a mitad de ciclo. Sin esto, un panico que ocurra antes de
+// llegar a p.store.Update (por ejemplo en poll, en Machine.Step, o en el
+// propio Update) deja el store con el estado y la mascara del ultimo ciclo
+// bueno -- que puede ser OK -- publicados para siempre si el panico es
+// deterministico y se repite cada ciclo. Es el mismo efecto del socket
+// muerto que motivo esta reescritura, solo que disparado por un bug de
+// codigo en vez de un enlace caido; "hoy no hay ningun camino alcanzable"
+// no es garantia de que seguira sin haberlo.
+//
+// La mascara va en cero pero con el largo correcto para la cantidad de
+// variables del equipo: una mascara de largo incorrecto hace que
+// store.Update descarte el ciclo entero por su cuenta (ver store.go), asi
+// que hay que respetar ese contrato tambien en el camino de panico.
+func (p *Poller) markUnreliable() {
+	mask := make([]uint16, (len(p.dev.Variables)+15)/16)
+	p.store.Update(p.dev.Name, nil, mask, p.cycle, time.Now().Unix(), store.StatusUnreachable)
 }
 
 // poll hace un intento de poleo. Devuelve los valores leidos, la mascara cruda,
@@ -222,7 +254,15 @@ func (p *Poller) decodeBlock(b device.Block, data []byte, values map[string]floa
 		var err error
 		if v.FC == 1 || v.FC == 2 {
 			bitIdx := addr - int(b.Addr)
-			if bitIdx/8 >= len(data) {
+			// Misma defensa que la rama de holding registers de abajo: sin
+			// el chequeo de negativo, un bitIdx<0 no cae en la guarda de
+			// arriba (la division entera trunca hacia cero) y llega a
+			// data[bitIdx/8] con un indice valido pero equivocado, o a
+			// bitIdx%8 negativo -- que hace panicar el shift de mas abajo
+			// ("negative shift amount"). No hay equipo de ejemplo hoy que
+			// lo dispare, pero la rama de holding ya se cuida de esto y
+			// esta no tiene por que quedar mas debil.
+			if bitIdx < 0 || bitIdx/8 >= len(data) {
 				continue
 			}
 			bit := byte(0)
@@ -242,26 +282,47 @@ func (p *Poller) decodeBlock(b device.Block, data []byte, values map[string]floa
 			slog.Warn("no se pudo decodificar", "equipo", p.dev.Name, "variable", v.Name, "err", err)
 			continue
 		}
-		if v.Witness != nil && !p.witnessDone {
+		// El chequeo de testigo es una condicion por variable testigo y por
+		// ciclo, no por bloque ni "una vez en la vida del poller": se repite
+		// cada vez que esa variable se decodifica, sin ningun flag de por
+		// medio. Un flag "ya verificada" (el bug original, y una version
+		// intermedia que se descarto: marcar solo la primera vez) puede
+		// apagar la proteccion antes de tiempo -- por bloque en el bug
+		// original, o para siempre despues de la primera lectura en la
+		// version descartada -- justo la que mas hace falta si el offset
+		// esta mal. Repetir el chequeo cada ciclo es mas caro en logs, pero
+		// el testigo es la unica salvaguarda contra un offset_protocolo mal
+		// configurado y el diseño pide que falle ruidosamente: mientras el
+		// valor siga fuera de rango, se sigue rechazando y avisando.
+		if v.Witness != nil {
 			if val < v.Witness.Min || val > v.Witness.Max {
 				slog.Error("VARIABLE TESTIGO FUERA DE RANGO: revisar offset_protocolo",
 					"equipo", p.dev.Name, "variable", v.Name, "valor", val,
 					"esperado", []float64{v.Witness.Min, v.Witness.Max})
 				continue // no se publica un valor que sabemos mal
 			}
-			slog.Info("variable testigo verificada", "equipo", p.dev.Name, "variable", v.Name, "valor", val)
+			slog.Debug("variable testigo verificada", "equipo", p.dev.Name, "variable", v.Name, "valor", val)
 		}
 		values[v.Name] = val
 		raw[idx/16] |= 1 << (idx % 16)
 	}
-	p.witnessDone = true
 }
 
-// connect abre la conexion respetando el limite de conexiones por minuto. Hay
-// equipos que no toleran el churn de conexiones: abrir y cerrar sin descanso
-// puede dejarlos rechazando Modbus un buen rato.
+// connect abre la conexion respetando el backoff y el limite de conexiones
+// por minuto. Hay equipos que no toleran el churn de conexiones: abrir y
+// cerrar sin descanso puede dejarlos rechazando Modbus un buen rato.
+//
+// Ninguna de las dos protecciones bloquea esta goroutine: cuando el backoff o
+// el limite por minuto postergan el intento, connect() vuelve enseguida con
+// false, poll() reporta el ciclo como inalcanzable, y el ciclo entero sigue
+// su curso normal (se sigue publicando, el ticker de Run no se atrasa). Un
+// time.Sleep aca adentro tendria el mismo efecto que el bug original: el
+// ciclo dejaria de avanzar mientras "espera".
 func (p *Poller) connect() bool {
 	now := time.Now()
+	if now.Before(p.nextAttempt) {
+		return false
+	}
 	if max := p.dev.Conn.MaxConnsPerMinute; max > 0 {
 		var recent []time.Time
 		for _, t := range p.connTimes {
@@ -285,12 +346,19 @@ func (p *Poller) connect() bool {
 		slog.Error("no conecta", "equipo", p.dev.Name, "addr", p.dev.Addr(), "err", err)
 		if p.backoff == 0 {
 			p.backoff = p.dev.Conn.BackoffInitial
-		} else if p.backoff < p.dev.Conn.BackoffMax {
+		} else {
 			p.backoff *= 2
+		}
+		if max := p.dev.Conn.BackoffMax; max > 0 && p.backoff > max {
+			p.backoff = max
+		}
+		if p.backoff > 0 {
+			p.nextAttempt = now.Add(p.backoff)
 		}
 		return false
 	}
 	p.backoff = 0
+	p.nextAttempt = time.Time{}
 	p.conn = c
 	slog.Info("conectado", "equipo", p.dev.Name, "addr", p.dev.Addr())
 	return true

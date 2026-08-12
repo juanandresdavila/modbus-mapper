@@ -22,7 +22,7 @@ type Variable struct {
 	Order   ByteOrder
 	Scale   float64
 	Units   string
-	Witness *Range // si esta, la primera lectura tiene que caer adentro
+	Witness *Range // si esta, cada lectura tiene que caer adentro (ver internal/poller)
 }
 
 type ConnConfig struct {
