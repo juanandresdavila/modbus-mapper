@@ -1,0 +1,180 @@
+// Package poller implementa el ciclo de poleo y la logica de cortes.
+package poller
+
+import "time"
+
+type EventKind string
+
+const (
+	OutageOpened  EventKind = "corte_abierto"
+	OutageUpdated EventKind = "corte_actualizado"
+	OutageClosed  EventKind = "corte_cerrado"
+	Microcut      EventKind = "microcorte"
+)
+
+// Event es algo que la historia tiene que registrar.
+type Event struct {
+	Kind   EventKind
+	Start  time.Time
+	End    time.Time
+	Vars   []string
+	Cycles int
+	Total  bool
+}
+
+// Machine decide, a partir de la mascara cruda de cada ciclo, cual es la
+// mascara efectiva que se publica y que eventos se registran.
+//
+// No hace I/O: recibe el timestamp y la mascara, devuelve decisiones. Es lo que
+// permite testear toda la logica de cortes con secuencias sinteticas.
+type Machine struct {
+	names []string
+	grace time.Duration
+
+	failSince    []time.Time // por variable, cuando empezo a fallar (cero = no falla)
+	inOutage     bool
+	outageVars   map[string]bool
+	outageCycles int
+
+	microSince  time.Time
+	microVars   map[string]bool
+	microCycles int
+	prevRawBad  bool
+
+	microcuts int
+}
+
+func NewMachine(names []string, grace time.Duration) *Machine {
+	return &Machine{
+		names:      names,
+		grace:      grace,
+		failSince:  make([]time.Time, len(names)),
+		outageVars: map[string]bool{},
+		microVars:  map[string]bool{},
+	}
+}
+
+func (m *Machine) Microcuts() int { return m.microcuts }
+
+func (m *Machine) bit(mask []uint16, i int) bool {
+	if i/16 >= len(mask) {
+		return false
+	}
+	return mask[i/16]&(1<<(i%16)) != 0
+}
+
+func (m *Machine) allOK(mask []uint16) bool {
+	for i := range m.names {
+		if !m.bit(mask, i) {
+			return false
+		}
+	}
+	return true
+}
+
+// Step procesa un ciclo. Devuelve la mascara efectiva a publicar y los eventos.
+func (m *Machine) Step(ts time.Time, raw []uint16) ([]uint16, []Event) {
+	n := len(m.names)
+	eff := make([]uint16, (n+15)/16)
+	var failedNow []string
+
+	for i := range m.names {
+		if m.bit(raw, i) {
+			m.failSince[i] = time.Time{}
+			eff[i/16] |= 1 << (i % 16)
+			continue
+		}
+		if m.failSince[i].IsZero() {
+			m.failSince[i] = ts
+		}
+		// Dentro de la gracia se sigue publicando el ultimo valor como valido.
+		if m.grace > 0 && ts.Sub(m.failSince[i]) <= m.grace {
+			eff[i/16] |= 1 << (i % 16)
+		} else {
+			failedNow = append(failedNow, m.names[i])
+		}
+	}
+
+	var events []Event
+	rawBad := !m.allOK(raw)
+
+	// Acumulador de microcorte: episodios de falla cruda que todavia no
+	// escalaron a corte real.
+	if rawBad && !m.inOutage {
+		if m.microSince.IsZero() {
+			m.microSince = ts
+		}
+		for i := range m.names {
+			if !m.bit(raw, i) {
+				m.microVars[m.names[i]] = true
+			}
+		}
+		m.microCycles++
+	}
+	recovered := !rawBad && m.prevRawBad && !m.inOutage
+	m.prevRawBad = rawBad
+
+	switch {
+	case len(failedNow) > 0:
+		if !m.inOutage {
+			// Inicio retroactivo: cuando empezo a fallar, no cuando vencio la gracia.
+			start := ts
+			for i := range m.names {
+				if !m.failSince[i].IsZero() && m.failSince[i].Before(start) {
+					start = m.failSince[i]
+				}
+			}
+			m.inOutage = true
+			m.outageCycles = 1
+			m.outageVars = map[string]bool{}
+			for _, v := range failedNow {
+				m.outageVars[v] = true
+			}
+			events = append(events, Event{
+				Kind: OutageOpened, Start: start, Vars: m.ordered(m.outageVars),
+				Cycles: 1, Total: len(failedNow) == len(m.names),
+			})
+			// El episodio escalo: ya no es microcorte.
+			m.resetMicro()
+		} else {
+			for _, v := range failedNow {
+				m.outageVars[v] = true
+			}
+			m.outageCycles++
+			events = append(events, Event{
+				Kind: OutageUpdated, Vars: m.ordered(m.outageVars),
+				Cycles: m.outageCycles, Total: len(failedNow) == len(m.names),
+			})
+		}
+	case m.inOutage:
+		m.inOutage = false
+		events = append(events, Event{Kind: OutageClosed, End: ts, Cycles: m.outageCycles})
+		m.resetMicro()
+	case recovered && !m.microSince.IsZero():
+		m.microcuts++
+		events = append(events, Event{
+			Kind: Microcut, Start: m.microSince, End: ts,
+			Vars: m.ordered(m.microVars), Cycles: m.microCycles,
+		})
+		m.resetMicro()
+	}
+	return eff, events
+}
+
+func (m *Machine) resetMicro() {
+	m.microSince = time.Time{}
+	m.microVars = map[string]bool{}
+	m.microCycles = 0
+}
+
+// ordered devuelve los nombres en el orden de declaracion del equipo, para que
+// el registro de cortes sea estable y comparable entre corridas.
+func (m *Machine) ordered(set map[string]bool) []string {
+	var out []string
+	for _, n := range m.names {
+		if set[n] {
+			out = append(out, n)
+		}
+	}
+	return out
+}
