@@ -20,3 +20,6 @@ bin/
 .env.local
 .DS_Store
 .terminos-prohibidos
+
+# Binario suelto de `go build` sin -o
+/modbus-mapper
