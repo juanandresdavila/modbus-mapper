@@ -2,8 +2,9 @@ equipo:
   nombre: PROT
   descripcion: >
     Equipo de ejemplo: rele de proteccion ficticio con muchas variables,
-    coils ademas de holding registers, direcciones de fabricante en el
-    rango 40000+, sin gracia y con limite de conexiones por minuto.
+    coils ademas de holding registers numerados en tablas de fabricante
+    separadas (la convencion Modicon clasica), sin gracia y con limite de
+    conexiones por minuto.
 
 conexion:
   host: 192.0.2.11
@@ -21,7 +22,17 @@ poleo:
   watchdog: 120s
 
 lectura:
-  offset_protocolo: -40000   # HRF40048 -> registro 48, convencion del fabricante
+  # El fabricante numera coils y holding registers en dos tablas separadas
+  # (la convencion Modicon: 0xxxx para coils, 4xxxx para holding), cada una
+  # con su propio desplazamiento a la direccion de protocolo. Con un solo
+  # offset por equipo esto no se puede expresar: si sirve para los holding
+  # (-40000) deja a los coils (numerados desde 1) en direccion negativa, y la
+  # validacion los rechaza. offset_protocolo (el general) sigue existiendo
+  # como default para cuando un equipo no necesita distinguir los dos
+  # espacios; este si necesita, asi que declara los dos especificos y no le
+  # hace falta el general.
+  offset_protocolo_bits: -1          # coil 1 (fabricante, 1-based) -> registro 0
+  offset_protocolo_registros: -40000 # HRF40048 -> registro 48, convencion del fabricante
 
 publicar:
   unit: 1
@@ -29,22 +40,20 @@ publicar:
   diagnostico: 41000
 
 variables:
-  # Coils de estado. offset_protocolo es unico por equipo y se le suma a la
-  # direccion de CUALQUIER variable (lo aplican por igual validate.go,
-  # poller.go y store.go), sea coil u holding register: por eso estos coils
-  # tambien llevan la base 40000, aunque el fabricante los numere aparte de
-  # los holding registers. Los de comando (apertura/cierre del interruptor,
-  # direcciones 40001-40003) NO se declaran: este gateway no escribe, y
-  # tampoco los queremos publicados.
-  - {nombre: EstadoDisyuntor,        fc: 1, addr: 40010, tipo: bool}
-  - {nombre: AlarmaGeneral,          fc: 1, addr: 40011, tipo: bool}
-  - {nombre: AlarmaSobrecorriente,   fc: 1, addr: 40012, tipo: bool}
-  - {nombre: AlarmaSobretemperatura, fc: 1, addr: 40013, tipo: bool}
-  - {nombre: BloqueoRearme,          fc: 1, addr: 40014, tipo: bool}
-  - {nombre: ModoRemoto,             fc: 1, addr: 40015, tipo: bool}
-  - {nombre: FallaComunicacionCampo, fc: 1, addr: 40016, tipo: bool}
-  - {nombre: ProteccionActiva,       fc: 1, addr: 40017, tipo: bool}
-  # Holding registers, dos por variable (float32).
+  # Coils de estado, numerados por el fabricante en su propia tabla (1-based),
+  # aparte de los holding registers. Los de comando (apertura/cierre del
+  # interruptor, direcciones de fabricante 1-3) NO se declaran: este gateway
+  # no escribe, y tampoco los queremos publicados.
+  - {nombre: EstadoDisyuntor,        fc: 1, addr: 10, tipo: bool}
+  - {nombre: AlarmaGeneral,          fc: 1, addr: 11, tipo: bool}
+  - {nombre: AlarmaSobrecorriente,   fc: 1, addr: 12, tipo: bool}
+  - {nombre: AlarmaSobretemperatura, fc: 1, addr: 13, tipo: bool}
+  - {nombre: BloqueoRearme,          fc: 1, addr: 14, tipo: bool}
+  - {nombre: ModoRemoto,             fc: 1, addr: 15, tipo: bool}
+  - {nombre: FallaComunicacionCampo, fc: 1, addr: 16, tipo: bool}
+  - {nombre: ProteccionActiva,       fc: 1, addr: 17, tipo: bool}
+  # Holding registers, dos por variable (float32), tabla de fabricante
+  # separada de la de coils (offset_protocolo_registros, no el de bits).
   - {nombre: Frecuencia,          fc: 3, addr: 40048, tipo: float32, orden: ABCD, unidad: Hz,
      testigo: {min: 45, max: 55}}
   - {nombre: TensionL1,           fc: 3, addr: 40050, tipo: float32, orden: ABCD, unidad: V}
