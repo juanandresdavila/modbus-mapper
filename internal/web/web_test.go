@@ -134,13 +134,32 @@ func TestAPIHealthConCicloExitoso(t *testing.T) {
 // TestAPIHealthEquipoQueCaeTrasCiclosPrevios cubre el otro extremo: un
 // equipo que si llego a responder pero despues empezo a fallar. Con
 // ciclos previos de por medio, epoch > 0 pero el status ya no es OK.
+//
+// Revisado por el hallazgo Important de la revision (edad del dato): la
+// version original de este test pasaba time.Now() como epoch en LOS DOS
+// Update (el bueno y el que cae), lo que codificaba sin querer el
+// comportamiento roto -- con los dos epochs practicamente iguales, no habia
+// forma de que un test viera la diferencia entre "la edad se congela en el
+// ultimo dato bueno" (correcto) y "la edad sigue el latido de cada ciclo"
+// (el bug: se queda clavada cerca de cero). Con un epoch viejo a proposito
+// en el ciclo bueno y "ahora" en el que cae, edad_dato_s tiene que reflejar
+// la antiguedad real (~90s), no el instante del ultimo latido.
 func TestAPIHealthEquipoQueCaeTrasCiclosPrevios(t *testing.T) {
 	st, h := newStoreAndHandler(t)
-	st.Update("AMB", map[string]float64{"TempExterior": 25.5}, []uint16{1}, 1, time.Now().Unix(), store.StatusOK)
+	staleEpoch := time.Now().Add(-90 * time.Second).Unix()
+	st.Update("AMB", map[string]float64{"TempExterior": 25.5}, []uint16{1}, 1, staleEpoch, store.StatusOK)
+	// El segundo ciclo no trajo NINGUN dato bueno (values nil): el epoch que
+	// se publica es el de ESTE ciclo (el latido, el gateway sigue vivo y
+	// poleando), pero no tiene que mover la edad del dato.
 	st.Update("AMB", nil, []uint16{0}, 2, time.Now().Unix(), store.StatusUnreachable)
 	item := salud(t, h)
 	if item["datos_ok"] != false {
 		t.Fatalf("datos_ok deberia ser false tras caer, aunque haya habido ciclos previos: %v", item)
+	}
+	edad, ok := item["edad_dato_s"].(float64)
+	if !ok || edad < 80 {
+		t.Fatalf("edad_dato_s tenia que reflejar la ultima lectura buena (~90s atras), no el latido "+
+			"de este ciclo (que daria ~0): %v", item)
 	}
 }
 

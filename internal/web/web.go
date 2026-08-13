@@ -92,9 +92,18 @@ func (s *Server) apiHealth(w http.ResponseWriter, r *http.Request) {
 		// endpoint para enterarse de que algo dejo (o nunca empezo) de
 		// responder.
 		haveData := snap.Epoch > 0
+		// edad_dato_s se mide contra LastGoodEpoch, NO contra Epoch: Epoch
+		// es el latido (se actualiza todos los ciclos, hayan traido dato o
+		// no) y con un equipo caido mientras el gateway sigue poleando eso
+		// dejaria la edad clavada cerca de cero para siempre -- justo lo
+		// contrario de lo que este endpoint tiene que avisar. LastGoodEpoch
+		// solo avanza en un ciclo con al menos una lectura buena, asi que
+		// se congela apenas el equipo deja de responder y la edad crece de
+		// verdad. El centinela -1 es el mismo: mientras no haya habido
+		// NINGUNA lectura buena todavia, no hay antiguedad que reportar.
 		age := int64(-1)
-		if haveData {
-			age = now - snap.Epoch
+		if snap.LastGoodEpoch > 0 {
+			age = now - snap.LastGoodEpoch
 		}
 		item := map[string]any{
 			"equipo":      name,
