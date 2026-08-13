@@ -64,9 +64,19 @@ func (s *Server) apiValues(w http.ResponseWriter, r *http.Request) {
 		item := map[string]any{
 			"valores": snap.Values,
 			"ciclo":   snap.Cycle,
-			"epoch":   snap.Epoch,
-			"estado":  snap.Status,
-			"fallas":  snap.Failed,
+			// epoch es el latido del gateway (se actualiza todos los ciclos,
+			// haya traido dato bueno o no); epoch_dato_ok es el epoch del
+			// ULTIMO ciclo con al menos una lectura buena, y es lo que se
+			// congela cuando un equipo deja de responder aunque el poller
+			// siga vivo. Las dos se exponen, separadas y rotuladas, porque
+			// son senales distintas -- ver Snapshot.Epoch/.LastGoodEpoch en
+			// internal/store y el panel (templates/index.html), que las usa
+			// para mostrar "latido" y "edad del dato" como dos cosas
+			// distintas en vez de confundirlas bajo un solo numero.
+			"epoch":         snap.Epoch,
+			"epoch_dato_ok": snap.LastGoodEpoch,
+			"estado":        snap.Status,
+			"fallas":        snap.Failed,
 		}
 		if p := s.pollers[name]; p != nil {
 			item["stats"] = p.Stats()

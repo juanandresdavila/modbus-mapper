@@ -83,6 +83,46 @@ func TestAPIValues(t *testing.T) {
 	}
 }
 
+// Hallazgo de la re-revision: el arreglo de la edad del dato (Important 4)
+// llego a /api/salud pero no a /api/values ni al panel /, que seguian
+// calculando (y rotulando) la edad contra el latido. /api/values tiene que
+// exponer el epoch de la ultima lectura BUENA por separado del latido, para
+// que el panel pueda mostrar las dos cosas rotuladas por lo que son.
+func TestAPIValuesExposesBothEpochAndLastGoodEpoch(t *testing.T) {
+	st, h := newStoreAndHandler(t)
+	staleEpoch := time.Now().Add(-90 * time.Second).Unix()
+	st.Update("AMB", map[string]float64{"TempExterior": 25.5}, []uint16{1}, 1, staleEpoch, store.StatusOK)
+	// El segundo ciclo no trajo ningun dato bueno: el latido sigue
+	// avanzando (el gateway sigue vivo), pero epoch_dato_ok tiene que
+	// quedar congelado en el ciclo anterior.
+	freshEpoch := time.Now().Unix()
+	st.Update("AMB", nil, []uint16{0}, 2, freshEpoch, store.StatusUnreachable)
+
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("GET", "/api/values", nil))
+	if rec.Code != 200 {
+		t.Fatalf("codigo %d", rec.Code)
+	}
+	var out map[string]map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatalf("json invalido: %v", err)
+	}
+	amb, ok := out["AMB"]
+	if !ok {
+		t.Fatalf("falta el equipo AMB en la respuesta: %v", out)
+	}
+	if got := int64(amb["epoch"].(float64)); got != freshEpoch {
+		t.Fatalf("epoch (el latido) tiene que ser el del ultimo ciclo (%d), hubo %d", freshEpoch, got)
+	}
+	if _, ok := amb["epoch_dato_ok"]; !ok {
+		t.Fatal("falta epoch_dato_ok en la respuesta: sin esto el panel no puede mostrar la edad real del dato")
+	}
+	if got := int64(amb["epoch_dato_ok"].(float64)); got != staleEpoch {
+		t.Fatalf("epoch_dato_ok tiene que quedar congelado en el ultimo ciclo con dato bueno (%d), hubo %d",
+			staleEpoch, got)
+	}
+}
+
 func TestAPIHealth(t *testing.T) {
 	rec := httptest.NewRecorder()
 	buildHandler(t).ServeHTTP(rec, httptest.NewRequest("GET", "/api/salud", nil))

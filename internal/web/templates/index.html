@@ -44,14 +44,25 @@ async function refrescar() {
   const partes = [];
   for (const [equipo, d] of Object.entries(datos)) {
     const clase = ESTADOS[d.estado] || "caido";
-    const edad = d.epoch ? ahora - d.epoch : -1;
+    // Dos edades, a proposito distintas y rotuladas cada una por lo que es
+    // (ver el comentario en internal/web/web.go, apiValues): "latido" es el
+    // epoch del bloque de diagnostico Modbus, se actualiza TODOS los ciclos
+    // haya o no dato bueno -- solo dice que el poller sigue vivo. "edad del
+    // dato" es contra epoch_dato_ok, el ultimo ciclo con al menos una
+    // lectura buena, y es la que se congela (y por lo tanto crece) cuando un
+    // equipo deja de responder aunque el gateway siga poleando. Mostrar solo
+    // el latido bajo el rotulo "edad del dato" (como hacia esta pantalla
+    // antes) es exactamente el bug: un equipo caido mostraria una edad
+    // cerca de cero para siempre.
+    const latido = d.epoch ? ahora - d.epoch : -1;
+    const edadDato = d.epoch_dato_ok ? ahora - d.epoch_dato_ok : -1;
     const nombres = Object.keys(d.valores || {}).sort();
     const filas = nombres.map(n =>
       `<tr><td>${esc(n)}</td><td class="num">${Number(d.valores[n]).toFixed(3)}</td></tr>`
     ).join("");
     partes.push(`<div class="equipo">
       <h2>${esc(equipo)} <span class="badge ${clase}">${NOMBRES[d.estado] || "?"}</span></h2>
-      <p>ciclo ${d.ciclo} · edad del dato ${edad}s · fallas ${d.fallas}
+      <p>ciclo ${d.ciclo} · latido ${latido}s · edad del dato ${edadDato}s · fallas ${d.fallas}
          ${d.stats ? `· reconexiones ${d.stats.Reconnects} · microcortes ${d.stats.Microcuts}` : ""}</p>
       <table><tr><th>variable</th><th class="num">valor</th></tr>${filas}</table>
     </div>`);
