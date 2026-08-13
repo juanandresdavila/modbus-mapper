@@ -1,7 +1,12 @@
 # modbus-mapper — diseño
 
 > Reescritura en Go de una herramienta Python previa, como herramienta multiequipo.
-> Fecha: 2026-08-12. Estado: diseño aprobado, pendiente de plan de implementación.
+> Fecha: 2026-08-12. Estado: implementado (v1). Este documento es el registro
+> de las decisiones de diseño tal como se tomaron, no una referencia viva; se
+> enmendó puntualmente donde la implementación terminó distinta (offset de
+> protocolo por espacio de direcciones, estado inicial "no alcanzable",
+> `/api/salud` y verificación continua del testigo) — ver `README.md` para el
+> comportamiento actual completo y `CLAUDE.md` para los gotchas aprendidos.
 
 ## Por qué
 
@@ -215,7 +220,14 @@ poleo:
   watchdog: 120s
 
 lectura:
-  offset_protocolo: -40000   # convención habitual del fabricante: HR 40000+ -> registro 0 del protocolo
+  # El fabricante numera coils y holding registers en dos tablas separadas
+  # (la convención Modicon: 0xxxx para coils, 4xxxx para holding), cada una
+  # con su propio desplazamiento a la dirección de protocolo -- ver "Offset
+  # de protocolo, por espacio de direcciones" más abajo. offset_protocolo (el
+  # general) sigue existiendo como default para cuando un equipo no necesita
+  # distinguir los dos espacios.
+  offset_protocolo_bits: -1          # coil 1 (fabricante, 1-based) -> registro 0
+  offset_protocolo_registros: -40000 # HR 40000+ -> registro 0 del protocolo
 
 publicar:
   unit: 1                    # mismo unit que el sensor ambiental
@@ -227,9 +239,10 @@ variables:
   - {nombre: V_L1N, fc: 3, addr: 40012, tipo: float32, orden: ABCD, unidad: V}
   - {nombre: F,     fc: 3, addr: 40048, tipo: float32, orden: ABCD, unidad: Hz,
      testigo: {min: 45, max: 55}}
-  - {nombre: Interruptor_A_Cerrado, fc: 1, addr: 10000, tipo: bool}
+  - {nombre: Interruptor_A_Cerrado, fc: 1, addr: 1, tipo: bool}
   # ... 80 floats + 139 coils más, con la misma estructura, transcritos de la
-  # planilla del fabricante
+  # planilla del fabricante -- ver equipos/ejemplo-proteccion.yaml para el
+  # archivo real y completo
 ```
 
 ### Campos
@@ -242,14 +255,29 @@ variables:
 microcortes previstos), `watchdog` (sin ninguna lectura buena por este tiempo, se
 recrea el cliente entero).
 
-**`lectura`** — `offset_protocolo`, sumado a cada `addr` antes de armar el frame.
-Permite escribir las direcciones tal como las da el fabricante y ajustar la
-convención en un solo lugar.
+**`lectura`** — `offset_protocolo` (general). Permite escribir las direcciones
+tal como las da el fabricante y ajustar la convención en un solo lugar.
+
+**Offset de protocolo, por espacio de direcciones.** Un único offset por
+equipo no alcanza cuando el fabricante numera coils/entradas discretas
+(`fc=1`/`fc=2`) y holding/input registers (`fc=3`/`fc=4`) en tablas separadas,
+cada una con su propia convención — el caso del equipo de protecciones de
+abajo, cuyos coils se numeran desde `1` en su propia tabla mientras sus
+holding registers vienen con el offset `-40000` clásico: con un solo offset,
+lo que sirve para uno dificulta al otro (los coils quedarían en dirección
+negativa). Por eso `lectura` admite además `offset_protocolo_bits` (pisa al
+general para `fc=1`/`fc=2`) y `offset_protocolo_registros` (pisa al general
+para `fc=3`/`fc=4`); el que corresponda según el espacio de la variable se
+suma a `addr` antes de armar el frame. Un equipo que solo declara el general
+—como el sensor ambiental de arriba— resuelve el mismo offset para cualquier
+variable, sea de bits o de registros: es el comportamiento de antes de que
+existieran los dos campos específicos, preservado por compatibilidad.
 
 **`publicar`** — `unit`, `modo`, `base` (solo en compacto), `diagnostico`.
 
-**`variables`** — `nombre`, `unit` (default: el del equipo), `fc` (1, 3 o 4),
-`addr`, `tipo` (`int16`, `uint16`, `int32`, `uint32`, `float32`, `bool`),
+**`variables`** — `nombre`, `unit` (default: el del equipo), `fc` (1 coils, 2
+entradas discretas, 3 holding o 4 input registers), `addr`, `tipo` (`int16`,
+`uint16`, `int32`, `uint32`, `float32`, `bool`),
 `orden` (`ABCD` big-endian por defecto, `CDAB` word-swapped, `DCBA`),
 `escala` (default 1.0), `unidad`, y `testigo` opcional.
 
@@ -275,11 +303,18 @@ cargadas un cliente caen donde deben.
 3. Tipos, órdenes de bytes o funciones desconocidas; `fc` de escritura.
 4. `base` o `diagnostico` fuera del rango 0-65535, o bloque que se pasa del final.
 
-Y **`testigo`**: si una variable declara rango plausible y la primera lectura cae
-fuera, el arranque falla ruidosamente. Es la verificación que ya se usa en
-integraciones de campo ("verificar con un registro conocido antes de dar por
-buena la carga"), automatizada. Evita publicar basura durante meses por un
-offset mal elegido.
+Y **`testigo`**, que no es una validación de arranque sino una guarda que se
+sostiene en el tiempo: si una variable declara rango plausible, **cada
+lectura de cada ciclo** —no solo la primera tras arrancar— se descarta y
+queda un error ruidoso en el log mientras el valor decodificado caiga fuera de
+ese rango. Repetir el chequeo en todos los ciclos (en vez de una bandera
+"ya verificada" que lo apague después del primero) es deliberado: la
+salvaguarda tiene que seguir activa ante una reconexión con el offset mal
+cambiado a mitad de operación, que es exactamente el momento en que más hace
+falta. Es la verificación que ya se usa en integraciones de campo ("verificar
+con un registro conocido antes de dar por buena la carga"), automatizada y
+sostenida. Evita publicar basura por un offset mal elegido, se descubra al
+arrancar o mucho después.
 
 ## Modelo de datos y flujo
 
@@ -311,6 +346,15 @@ máscaras de equipos con más de 16 variables se extienden igual, a partir de +6
 Los registros +4 y +5 sirven para alarmas en el SCADA sin tener que desarmar
 bitmasks. El epoch permite calcular la edad del dato, que es la otra mitad de
 la alarma pendiente (dato inválido y dato viejo).
+
+**Antes de completar su primer ciclo, un equipo publica estado `3` (no
+alcanzable), no `0` (OK).** El cero-valor de `estado` en memoria coincide
+numéricamente con OK; sin este cuidado explícito, un equipo recién arrancado
+—o uno mal configurado que nunca logra conectar— se vería sano en el mapa
+hasta su primer ciclo bueno, exactamente lo que "Manejo de errores" busca
+evitar en general. El datastore reserva cada equipo como no alcanzable desde
+que se crea, y solo pasa a OK/parcial/total cuando termina su primer ciclo
+real.
 
 ### Ciclo de poleo
 
@@ -401,6 +445,18 @@ Mismos endpoints que la versión anterior, con el equipo como dimensión nueva:
 `/api/salud` existe para que el día que se haga la alarma no dependa
 exclusivamente del SCADA: un chequeo externo puede pegarle a un endpoint y
 saber si algo dejó de actualizarse.
+
+Por equipo, la respuesta combina dos señales para distinguir explícitamente
+"nunca respondió" de "está sano": un campo booleano (`datos_ok`) que es cierto
+solo si el equipo ya completó al menos un ciclo **y** ese ciclo fue OK, y un
+centinela de edad del dato (`edad_dato_s`) que vale `-1` mientras no haya
+ningún ciclo publicado todavía, y a partir del primer ciclo pasa a ser la
+antigüedad real del último dato en segundos. Sin el centinela, un equipo que
+jamás completó un ciclo (epoch en su cero-valor) y uno que lo hizo hace
+segundos son indistinguibles con solo restar `now - epoch`; con el centinela,
+`edad_dato_s == -1` sostenido es la firma inequívoca de "nunca respondió",
+distinta de una edad que crece porque dejó de responder después de haber
+respondido antes.
 
 Los HTML se embeben en el binario con `go:embed`. Sigue siendo un solo archivo
 para copiar al destino de despliegue.

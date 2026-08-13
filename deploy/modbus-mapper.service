@@ -1,0 +1,40 @@
+# Unit de systemd generico para modbus-mapper.
+#
+# No hay un servidor de referencia: ajusta User, las rutas y los puertos al
+# entorno de cada instalacion antes de instalarlo. Si ya hay un gateway
+# anterior corriendo (por ejemplo la version Python que este proyecto
+# reemplaza), conviene levantar este unit en un puerto distinto y comparar
+# los dos en paralelo antes de tocar el puerto de produccion (ver README.md,
+# seccion "Migrar sin que el SCADA se entere").
+#
+# Instalacion tipica:
+#   sudo useradd --system --no-create-home modbusmapper
+#   sudo mkdir -p /opt/modbus-mapper/{bin,equipos,data}
+#   sudo cp bin/modbus-mapper-linux-amd64 /opt/modbus-mapper/bin/modbus-mapper
+#   sudo cp equipos/*.yaml /opt/modbus-mapper/equipos/   # las definiciones reales, no las de ejemplo
+#   sudo chown -R modbusmapper:modbusmapper /opt/modbus-mapper
+#   sudo cp deploy/modbus-mapper.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now modbus-mapper
+
+[Unit]
+Description=modbus-mapper — gateway Modbus multiequipo (solo lectura)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=modbusmapper
+WorkingDirectory=/opt/modbus-mapper
+ExecStart=/opt/modbus-mapper/bin/modbus-mapper serve \
+  --equipos /opt/modbus-mapper/equipos \
+  --listen-port 5020 \
+  --http-port 8080 \
+  --db /opt/modbus-mapper/data/modbus_mapper.db
+Restart=always
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

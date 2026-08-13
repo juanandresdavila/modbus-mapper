@@ -5,10 +5,21 @@ code in this repository.
 
 ## Project state
 
-**Repo nuevo, código sin escribir.** Hay diseño cerrado y plan de
-implementación; la primera tarea (esqueleto del módulo, Makefile con
-compilación cruzada) está portada de un prototipo previo y es lo único que
-existe.
+**Implementación completa.** El plan de `docs/superpowers/plans/` está
+ejecutado de punta a punta y `go test ./...` pasa en verde: poleo multiequipo
+con reconexión y watchdog, servidor Modbus de solo lectura, datastore
+unificado (modo compacto y espejo), máquina de cortes con gracia y
+microcortes, persistencia SQLite, panel HTTP y API de diagnóstico, offset de
+protocolo por espacio de direcciones, y despliegue con systemd
+(`deploy/modbus-mapper.service`). `README.md` es la puerta de entrada para
+quien llega sin contexto — qué problema resuelve, cómo se agrega un equipo,
+qué significa cada campo del bloque de diagnóstico. Los dos equipos de
+ejemplo (`equipos/ejemplo-ambiental.yaml`, `equipos/ejemplo-proteccion.yaml`)
+son la referencia ejecutable del formato YAML.
+
+Pendiente real, fuera del alcance de este repo: la alarma en el SCADA sobre
+`estado`/edad del dato de `/api/salud`. Este gateway deja publicados los datos
+para construirla; construirla es trabajo del lado de cada instalación.
 
 modbus-mapper es un gateway Modbus TCP multiequipo: polea N equipos según lo
 que digan sus archivos YAML, tolera sus fallas, y republica todo en un mapa
@@ -184,6 +195,17 @@ Cosas que se aprenden rompiendo algo en una planta.
   mismo registro se documenta como `40048`, `40047` o `48` según quién escriba.
   Por eso existe `offset_protocolo` en el YAML: se transcribe la dirección tal
   como la da el fabricante y se ajusta la convención en un solo lugar.
+- **El desplazamiento se resuelve por espacio de direcciones, no uno solo por
+  equipo.** Coils/entradas discretas (`fc=1`/`fc=2`) y holding/input registers
+  (`fc=3`/`fc=4`) son dos espacios independientes en Modbus, y un fabricante
+  puede numerar cada uno en su propia tabla con su propio desplazamiento — un
+  equipo con coils 1-based en una tabla y holding registers `40000+` en otra
+  no entra en un único offset sin que alguno de los dos quede en dirección
+  negativa. Por eso `offset_protocolo_bits` y `offset_protocolo_registros`
+  pisan a `offset_protocolo` (el general) para su espacio; `Device.OffsetFor`
+  es el único lugar donde se resuelve la regla, para que los puntos que la
+  necesitan (validación, agrupación en bloques, decodificación, publicación)
+  no terminen recalculándola cada uno por su cuenta y divergiendo.
 - **Una variable testigo resuelve la duda del offset sola.** Declarar el rango
   plausible de un registro conocido (una frecuencia de línea tiene que dar
   cerca de 50 o 60 Hz) hace que el arranque falle ruidosamente en vez de
