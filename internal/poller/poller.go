@@ -53,7 +53,19 @@ type Poller struct {
 	nextAttempt time.Time   // en cero: sin postergacion, se puede intentar ya
 	connTimes   []time.Time // para conexiones_por_minuto_max
 	cycle       uint16
+
+	// witnessBad cuenta, por variable testigo, cuantos ciclos CONSECUTIVOS
+	// lleva fuera de rango. Solo se usa para throttlear el log (ver
+	// decodeBlock); el rechazo del valor en si no depende de esto, es
+	// incondicional todos los ciclos.
+	witnessBad map[string]int
 }
+
+// witnessLogEvery es cada cuantos ciclos se repite el log de una testigo que
+// sigue fuera de rango, despues del primero (la transicion). Sin esto, un
+// offset mal configurado que nunca se corrige emite una linea de log por
+// ciclo para siempre -- a 1 poleo/s, unas 86000 lineas por dia por variable.
+const witnessLogEvery = 60
 
 func New(d *device.Device, st *store.Store, db History) *Poller {
 	names := make([]string, len(d.Variables))
@@ -61,11 +73,12 @@ func New(d *device.Device, st *store.Store, db History) *Poller {
 		names[i] = v.Name
 	}
 	return &Poller{
-		dev:    d,
-		store:  st,
-		db:     db,
-		m:      NewMachine(names, d.Poll.Grace),
-		blocks: device.GroupBlocks(d, 125),
+		dev:        d,
+		store:      st,
+		db:         db,
+		m:          NewMachine(names, d.Poll.Grace),
+		blocks:     device.GroupBlocks(d, 125),
+		witnessBad: map[string]int{},
 	}
 }
 
@@ -132,7 +145,7 @@ func (p *Poller) oneCycle() {
 	p.mu.Unlock()
 
 	values, raw, unreachable := p.poll()
-	eff, events := p.m.Step(ts, raw)
+	eff, events := p.m.Step(ts, raw, unreachable)
 
 	st := store.StatusOK
 	switch {
@@ -218,11 +231,15 @@ func (p *Poller) poll() (map[string]float64, []uint16, bool) {
 		}
 	}
 	for _, b := range p.blocks {
-		unit := b.Unit
-		if unit == 0 {
-			unit = p.dev.Publish.Unit
-		}
-		data, err := p.conn.Read(b.FC, unit, b.Addr, b.Count)
+		// b.Unit ya viene resuelto: internal/config.LoadDevice reemplaza el 0
+		// (esclavo omitido en el YAML) por el unit del equipo una sola vez,
+		// al cargar la configuracion -- antes de que GroupBlocks agrupe. Si
+		// esto resolviera el default aca, GroupBlocks ya habria agrupado con
+		// el valor crudo (0 para las variables que lo omiten) y una variable
+		// con unit omitido nunca terminaria en el mismo bloque que otra del
+		// mismo esclavo declarada explicita, duplicando transacciones Modbus
+		// contra el mismo equipo.
+		data, err := p.conn.Read(b.FC, b.Unit, b.Addr, b.Count)
 		if err != nil {
 			if mbtcp.IsLinkDown(err) {
 				// Enlace caido: se aborta el ciclo entero y se cierra el
@@ -247,6 +264,11 @@ func (p *Poller) poll() (map[string]float64, []uint16, bool) {
 }
 
 func (p *Poller) decodeBlock(b device.Block, data []byte, values map[string]float64, raw []uint16) {
+	if p.witnessBad == nil {
+		// Defensivo: New() ya lo inicializa, pero algunos tests de caja
+		// blanca arman un *Poller a mano sin pasar por New().
+		p.witnessBad = map[string]int{}
+	}
 	for _, idx := range b.Vars {
 		v := p.dev.Variables[idx]
 		addr := int(v.Addr) + p.dev.OffsetFor(v)
@@ -290,16 +312,29 @@ func (p *Poller) decodeBlock(b device.Block, data []byte, values map[string]floa
 		// apagar la proteccion antes de tiempo -- por bloque en el bug
 		// original, o para siempre despues de la primera lectura en la
 		// version descartada -- justo la que mas hace falta si el offset
-		// esta mal. Repetir el chequeo cada ciclo es mas caro en logs, pero
-		// el testigo es la unica salvaguarda contra un offset_protocolo mal
-		// configurado y el diseño pide que falle ruidosamente: mientras el
-		// valor siga fuera de rango, se sigue rechazando y avisando.
+		// esta mal. El testigo es la unica salvaguarda contra un
+		// offset_protocolo mal configurado: mientras el valor siga fuera de
+		// rango, se sigue rechazando SIEMPRE, todos los ciclos, sin
+		// excepcion -- eso no se throttlea, solo el log de abajo.
 		if v.Witness != nil {
 			if val < v.Witness.Min || val > v.Witness.Max {
-				slog.Error("VARIABLE TESTIGO FUERA DE RANGO: revisar offset_protocolo",
-					"equipo", p.dev.Name, "variable", v.Name, "valor", val,
-					"esperado", []float64{v.Witness.Min, v.Witness.Max})
+				// El log si se throttlea (a 1 poleo/s serian ~86000 lineas
+				// por dia por variable): se avisa en la transicion (n==1,
+				// para no perderse el momento en que empezo) y despues cada
+				// witnessLogEvery ciclos, para que la anomalia siga visible
+				// sin ahogar el log. El rechazo de arriba (el continue) no
+				// depende de esto.
+				p.witnessBad[v.Name]++
+				if n := p.witnessBad[v.Name]; n == 1 || n%witnessLogEvery == 0 {
+					slog.Error("VARIABLE TESTIGO FUERA DE RANGO: revisar offset_protocolo",
+						"equipo", p.dev.Name, "variable", v.Name, "valor", val,
+						"esperado", []float64{v.Witness.Min, v.Witness.Max}, "ciclos_consecutivos", n)
+				}
 				continue // no se publica un valor que sabemos mal
+			}
+			if p.witnessBad[v.Name] > 0 {
+				slog.Info("variable testigo de vuelta en rango", "equipo", p.dev.Name, "variable", v.Name, "valor", val)
+				delete(p.witnessBad, v.Name)
 			}
 			slog.Debug("variable testigo verificada", "equipo", p.dev.Name, "variable", v.Name, "valor", val)
 		}

@@ -3,8 +3,10 @@ package poller
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"net"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -567,6 +569,202 @@ func TestCycleAdvancesWhileBackoffGatesReconnection(t *testing.T) {
 	}
 	if snap := st.Snapshot("BACKOFF_LIVE"); snap.Status == store.StatusOK {
 		t.Fatal("un equipo inalcanzable no puede publicarse como OK")
+	}
+}
+
+// --- Hallazgo Important de la revision: la gracia no puede enmascarar la
+// caida del enlace entero. Los dos tests de mas abajo son la version de
+// integracion (poller + store reales) de los tests unitarios de Machine en
+// state_test.go: verifican que el efecto llega hasta lo que el store
+// publica, no solo lo que Machine.Step devuelve en aislamiento. ---
+
+func allMaskZero(mask []uint16) bool {
+	for _, w := range mask {
+		if w != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// Subcaso (a): equipo inalcanzable desde el arranque, con gracia
+// configurada. Sin el fix, el primer ciclo (mascara cruda en cero) entra en
+// la gracia por variable y publica "todo OK" con los registros en su
+// cero-valor inicial -- 0.0 marcado como dato valido, la violacion de
+// dominio mas grave posible (ver CLAUDE.md, Reglas de dominio).
+func TestUnreachableFromStartIgnoresGrace(t *testing.T) {
+	d := unreachableDevice("NEVERUP", 10*time.Millisecond, 20*time.Millisecond, 20*time.Millisecond)
+	d.Poll.Grace = 5 * time.Second // gracia generosa: no tiene que aplicar igual
+	st := store.New([]*device.Device{d})
+	p := New(d, st, newFakeHistory())
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	go p.Run(ctx)
+
+	waitFor(t, func() bool { return p.Stats().Cycles > 3 }, 2*time.Second, "que el ciclo avance")
+
+	snap := st.Snapshot("NEVERUP")
+	if snap.Status != store.StatusUnreachable {
+		t.Fatalf("un equipo que nunca conecto tiene que quedar Unreachable, hubo %v", snap.Status)
+	}
+	if snap.Failed != len(d.Variables) {
+		t.Fatalf("con el equipo inalcanzable desde el arranque TODAS las variables tienen que "+
+			"contar como falladas (la gracia no puede aplicar sin ningun valor bueno retenido): "+
+			"hubo %d de %d", snap.Failed, len(d.Variables))
+	}
+	if !allMaskZero(snap.Mask) {
+		t.Fatalf("la mascara tiene que quedar en cero pese a la gracia configurada, hubo %v", snap.Mask)
+	}
+}
+
+// Subcaso (b): el equipo funciono normal y despues se cae el enlace entero
+// (no una variable puntual). Con gracia configurada, sin el fix esto seguiria
+// publicando la mascara vieja (todo OK, con los ultimos valores buenos) hasta
+// agotar los `grace` segundos -- la gracia esta pensada para microcortes por
+// variable, no para tapar la caida del enlace completo. El timeout corto de
+// waitFor (bien por debajo de los 5s de gracia) es lo que hace fallar el test
+// sin el fix: si la mascara tarda en caer, se agota esperando.
+func TestLinkLostAfterWorkingIgnoresGrace(t *testing.T) {
+	srv := mbtcp.NewTestServer(t, fixedFloat(50.0))
+	defer srv.Close()
+	d := testDevice(srv.Addr())
+	d.Poll.Grace = 5 * time.Second // gracia >> intervalo de poleo (50ms)
+	st := store.New([]*device.Device{d})
+	p := New(d, st, newFakeHistory())
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	go p.Run(ctx)
+
+	waitFor(t, func() bool { return p.Stats().Cycles > 2 }, 2*time.Second, "arranque")
+	if snap := st.Snapshot("FAKE"); snap.Status != store.StatusOK {
+		t.Fatalf("antes de la caida el equipo tiene que estar OK: %v", snap.Status)
+	}
+
+	srv.Close() // el equipo entero desaparece: enlace caido, no una variable puntual
+
+	waitFor(t, func() bool {
+		return allMaskZero(st.Snapshot("FAKE").Mask)
+	}, time.Second, "que la mascara caiga sin esperar la gracia (la caida es del equipo entero)")
+}
+
+// El limite de conexiones por minuto (conexiones_por_minuto_max en el YAML)
+// es la unica proteccion de campo contra el churn de conexiones que no tenia
+// ningun test dedicado -- ver CLAUDE.md, Gotchas de campo: hay equipos que
+// rechazan Modbus un buen rato si se los golpea con reconexiones seguidas.
+// bypassea el backoff (reseteando nextAttempt en cada intento) para aislar
+// especificamente el mecanismo del limite por minuto, no el del backoff
+// (que ya tiene su propia cobertura en TestBackoff*).
+func TestMaxConnsPerMinuteLimitsAttempts(t *testing.T) {
+	d := unreachableDevice("CHURN", 0, 0, time.Second)
+	d.Conn.MaxConnsPerMinute = 3
+	st := store.New([]*device.Device{d})
+	p := New(d, st, newFakeHistory())
+
+	for i := 0; i < 3; i++ {
+		p.nextAttempt = time.Time{} // sin backoff (BackoffInitial=0): aislar el limite por minuto
+		if p.connect() {
+			t.Fatalf("intento %d: se esperaba que fallara (nada escucha en el puerto 1)", i)
+		}
+	}
+	before := p.Stats().ConnectFails
+	p.nextAttempt = time.Time{}
+	if p.connect() {
+		t.Fatal("el cuarto intento tenia que quedar bloqueado por el limite de 3 conexiones por minuto")
+	}
+	if got := p.Stats().ConnectFails; got != before {
+		t.Fatalf("un intento bloqueado por el limite por minuto no tiene que sumar otro fallo de Dial: "+
+			"antes=%d ahora=%d", before, got)
+	}
+}
+
+// countingLogHandler cuenta cuantos records de slog contienen match en su
+// mensaje, para verificar que el log de la testigo fuera de rango esta
+// throttleado sin depender de parsear texto de stdout/stderr.
+type countingLogHandler struct {
+	mu    sync.Mutex
+	match string
+	count int
+}
+
+func (h *countingLogHandler) Enabled(context.Context, slog.Level) bool { return true }
+func (h *countingLogHandler) Handle(_ context.Context, r slog.Record) error {
+	if strings.Contains(r.Message, h.match) {
+		h.mu.Lock()
+		h.count++
+		h.mu.Unlock()
+	}
+	return nil
+}
+func (h *countingLogHandler) WithAttrs(_ []slog.Attr) slog.Handler { return h }
+func (h *countingLogHandler) WithGroup(_ string) slog.Handler      { return h }
+func (h *countingLogHandler) Count() int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.count
+}
+
+// witnessOutOfRangeBlock arma el bloque y los bytes crudos (Float32, ABCD)
+// de un unico valor fuera del rango [0,10] declarado como testigo.
+func witnessOutOfRangeDevice() (*device.Device, device.Block, []byte) {
+	d := &device.Device{
+		Name: "WITLOG",
+		Variables: []device.Variable{
+			{Name: "v", FC: 3, Addr: 0, Type: device.Float32, Order: device.ABCD, Scale: 1,
+				Witness: &device.Range{Min: 0, Max: 10}},
+		},
+	}
+	b := device.Block{FC: 3, Addr: 0, Count: 2, Vars: []int{0}}
+	regs := device.EncodeFloat32(999.0) // fuera de [0,10]
+	data := []byte{byte(regs[0] >> 8), byte(regs[0]), byte(regs[1] >> 8), byte(regs[1])}
+	return d, b, data
+}
+
+// Grupo B, minor de la revision: el log de la testigo fuera de rango se
+// emitia en TODOS los ciclos -- a 1 poleo/s, unas 86000 lineas por dia por
+// variable. Throttleado: se avisa en la transicion y despues cada
+// witnessLogEvery ciclos, nunca todos.
+func TestWitnessLogThrottled(t *testing.T) {
+	prevLevel := slog.Default()
+	h := &countingLogHandler{match: "TESTIGO FUERA DE RANGO"}
+	slog.SetDefault(slog.New(h))
+	defer slog.SetDefault(prevLevel)
+
+	d, block, data := witnessOutOfRangeDevice()
+	p := &Poller{dev: d}
+
+	const cycles = 130
+	for i := 0; i < cycles; i++ {
+		values := map[string]float64{}
+		raw := make([]uint16, 1)
+		p.decodeBlock(block, data, values, raw)
+	}
+	if got := h.Count(); got >= cycles {
+		t.Fatalf("el log de la testigo tiene que estar throttleado, se emitieron %d lineas en %d ciclos", got, cycles)
+	}
+	if got := h.Count(); got < 2 {
+		t.Fatalf("se esperaba al menos la transicion y una repeticion throttleada, hubo %d", got)
+	}
+}
+
+// Lo unico que se throttlea es el LOG: el rechazo del valor (no publicarlo)
+// es incondicional, todos los ciclos, y eso no se toca -- es la salvaguarda
+// real contra un offset_protocolo mal configurado.
+func TestWitnessRejectsValueEveryCycleRegardlessOfLogThrottle(t *testing.T) {
+	d, block, data := witnessOutOfRangeDevice()
+	p := &Poller{dev: d}
+
+	const cycles = 130
+	for i := 0; i < cycles; i++ {
+		values := map[string]float64{}
+		raw := make([]uint16, 1)
+		p.decodeBlock(block, data, values, raw)
+		if _, ok := values["v"]; ok {
+			t.Fatalf("ciclo %d: la testigo fuera de rango no tiene que publicarse nunca, throttle o no", i)
+		}
+	}
+	if p.witnessBad["v"] != cycles {
+		t.Fatalf("el contador interno tiene que reflejar TODOS los ciclos fallados: %d de %d",
+			p.witnessBad["v"], cycles)
 	}
 }
 
