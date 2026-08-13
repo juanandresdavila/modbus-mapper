@@ -58,6 +58,14 @@ de los equipos de una red industrial no son información que se publique.
   commit si detecta IP privadas en lo que se está por commitear. Además lee
   `.terminos-prohibidos` (gitignoreado, un término por línea) para que cada uno
   agregue los nombres de su instalación sin publicarlos acá.
+- **`make scan` revisa lo que ya está.** El hook protege hacia adelante y se
+  puede saltear con `--no-verify`; `make scan` corre gitleaks sobre el
+  historial completo, con las reglas de secretos que trae por defecto más una
+  propia (`.gitleaks.toml`) para direcciones RFC 1918. Los dos cubren cosas
+  distintas y ninguno reemplaza al otro. **Correrlo antes de publicar el
+  repositorio y después de importar código de otro lado**: al publicar se
+  publican todos los commits, no solo el árbol actual, así que un dato que
+  entró y salió en un commit intermedio sigue estando ahí.
 - Los mapas Modbus de equipos comerciales suelen ser documentación propietaria
   del fabricante. **No se transcriben al repo público**: los ejemplos son
   equipos inventados que ejercitan las mismas capacidades.

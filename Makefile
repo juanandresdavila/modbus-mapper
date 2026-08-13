@@ -1,7 +1,7 @@
 VERSION := $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 LDFLAGS := -s -w -X github.com/juanandresdavila/modbus-mapper/internal/version.value=$(VERSION)
 
-.PHONY: test build linux hooks clean
+.PHONY: test build linux hooks scan clean
 
 test:
 	go test ./...
@@ -18,6 +18,13 @@ linux:
 hooks:
 	git config core.hooksPath scripts/hooks
 	@echo "hook de pre-commit instalado"
+
+# Escanea el historial completo: secretos (reglas por defecto de gitleaks) y
+# direcciones IP privadas (regla propia de .gitleaks.toml). El hook corta lo que
+# entra; esto revisa lo que ya esta. Correr antes de publicar el repositorio.
+scan:
+	@command -v gitleaks >/dev/null || { echo "falta gitleaks: brew install gitleaks"; exit 1; }
+	gitleaks git --no-banner --redact -v
 
 clean:
 	rm -rf bin/

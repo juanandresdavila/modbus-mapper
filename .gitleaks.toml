@@ -1,0 +1,50 @@
+# Configuracion de gitleaks para este repositorio.
+#
+# Las reglas por defecto de gitleaks buscan secretos: claves de API, tokens,
+# credenciales. Este repo tiene ademas un riesgo propio que ninguna de esas
+# reglas cubre: es publico, y quien lo use va a tener definidos aca adentro los
+# equipos de una red industrial. Una direccion IP privada que se cuele en un
+# ejemplo o en un test publica parte del mapa de esa red.
+#
+# El hook de pre-commit (scripts/hooks/pre-commit) ya corta eso antes de que
+# entre, pero se puede saltear con `git commit --no-verify`. Esta regla es la
+# segunda linea: detecta lo que YA esta en el historial.
+#
+# Uso:
+#   gitleaks git --no-banner -v        # escanea todo el historial
+#   gitleaks dir --no-banner -v        # escanea el arbol de trabajo
+#
+# Correrlo antes de publicar el repo, y despues de cualquier import de codigo
+# que venga de otro lado.
+
+title = "modbus-mapper"
+
+[extend]
+# Conservar todas las reglas de secretos que trae gitleaks.
+useDefault = true
+
+[[rules]]
+id = "private-ipv4"
+description = "Direccion IPv4 privada (RFC 1918): posible fuga del mapa de una red real"
+regex = '''(?:^|[^0-9.])((?:10\.\d{1,3}\.\d{1,3}\.\d{1,3})|(?:192\.168\.\d{1,3}\.\d{1,3})|(?:172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}))(?:[^0-9.]|$)'''
+tags = ["network", "infrastructure"]
+
+[rules.allowlist]
+# Estas si son legitimas y aparecen a proposito en ejemplos, tests y docs.
+regexTarget = "match"
+regexes = [
+  # TEST-NET-1 (RFC 5737): el rango reservado para documentacion.
+  '''192\.0\.2\.\d{1,3}''',
+  # Loopback y bind a todas las interfaces.
+  '''127\.0\.0\.1''',
+  '''0\.0\.0\.0''',
+]
+
+[allowlist]
+description = "Rutas sin datos de red real"
+paths = [
+  # Los artefactos de planificacion no se versionan, pero por las dudas.
+  '''\.superpowers/''',
+  # Este mismo archivo contiene los patrones, no direcciones reales.
+  '''\.gitleaks\.toml''',
+]
