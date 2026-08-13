@@ -1,6 +1,7 @@
 package history
 
 import (
+	"fmt"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -156,4 +157,51 @@ func TestRecordEventConcurrent(t *testing.T) {
 		}(dev)
 	}
 	wg.Wait()
+}
+
+// Important de la revision: TestRecordEventConcurrent (arriba) descarta
+// todos los errores que devuelve RecordEvent, asi que nunca podia detectar
+// "database is locked" -- el sintoma real medido con 6 equipos a 1 Hz
+// escribiendo en el mismo instante (65% de las escrituras perdidas sin
+// busy_timeout). Este test hace lo mismo que la arquitectura real -- N
+// goroutines por equipo, todas arrancando juntas con una barrera para
+// maximizar la contencion, como los pollers reales que arrancan en un bucle
+// apretado -- pero JUNTA los errores en vez de tirarlos, y falla si alguno
+// aparece. Heartbeat es el escritor mas frecuente del sistema real (se llama
+// TODOS los ciclos, fallen o no), asi que es el que mas presion pone sobre
+// el lock de escritura de SQLite.
+func TestConcurrentWritesNeverReturnError(t *testing.T) {
+	db := openTemp(t)
+	const devices = 6
+	const itersPerDevice = 40
+
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	errs := make(chan error, devices*itersPerDevice)
+
+	for d := 0; d < devices; d++ {
+		dev := fmt.Sprintf("EQ%d", d)
+		wg.Add(1)
+		go func(dev string) {
+			defer wg.Done()
+			<-start // todas las goroutines arrancan en el mismo instante, como los pollers reales
+			for i := 0; i < itersPerDevice; i++ {
+				if err := db.Heartbeat(dev, time.Now(), uint16(i)); err != nil {
+					errs <- fmt.Errorf("%s ciclo %d: %w", dev, i, err)
+				}
+			}
+		}(dev)
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+
+	var failed []error
+	for e := range errs {
+		failed = append(failed, e)
+	}
+	if len(failed) > 0 {
+		t.Fatalf("%d de %d escrituras concurrentes devolvieron error (se esperaban 0 con busy_timeout "+
+			"configurado); primer error: %v", len(failed), devices*itersPerDevice, failed[0])
+	}
 }

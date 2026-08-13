@@ -82,6 +82,28 @@ func Open(path string) (*DB, error) {
 	if err != nil {
 		return nil, err
 	}
+	// SQLite solo admite un escritor genuino a la vez (aunque WAL, abajo,
+	// deja leer en paralelo). Los pollers arrancan en un bucle apretado (ver
+	// runServe), asi que sus tickers quedan practicamente alineados y todos
+	// terminan escribiendo (Heartbeat, RecordEvidence, RecordEvent) en el
+	// mismo instante, ciclo tras ciclo. Con el pool por defecto de
+	// database/sql, eso abre varias conexiones fisicas del mismo proceso que
+	// compiten entre si por el lock de escritura y se devuelven "database is
+	// locked" unas a otras -- medido: 65% de las escrituras perdidas con 6
+	// equipos a 1 Hz. Ademas PRAGMA busy_timeout (la espera antes de fallar,
+	// mas abajo) es una propiedad POR CONEXION: con el pool sin acotar no
+	// hay garantia de que se haya aplicado en la conexion que atiende cada
+	// consulta. Limitar a una sola conexion fisica resuelve las dos cosas a
+	// la vez: elimina la contencion entre conexiones del propio proceso (que
+	// era la mayoria del problema medido) y hace que el busy_timeout, seteado
+	// una vez aca, valga para todo lo que el proceso haga contra esta base.
+	// Lo que queda -- contencion con OTRO proceso, por ejemplo `sqlite3
+	// met_history.db` abierto a mano mientras el gateway corre -- es
+	// justamente lo que el timeout de espera cubre.
+	sq.SetMaxOpenConns(1)
+	if _, err := sq.Exec(`PRAGMA busy_timeout = 5000`); err != nil {
+		return nil, err
+	}
 	if _, err := sq.Exec(`PRAGMA journal_mode=WAL`); err != nil {
 		return nil, err
 	}
@@ -161,7 +183,17 @@ func (db *DB) RecordEvent(dev string, ev poller.Event) error {
 		if err != nil {
 			return err
 		}
-		id, _ := res.LastInsertId()
+		// Si LastInsertId fallara y el error se descartara (como antes), id
+		// quedaria en su cero-valor y db.openID[dev] apuntaria al corte
+		// equivocado -- o a ninguno -- sin que nada lo avise: el cierre
+		// posterior (OutageClosed) caeria en la rama de "cierre sin apertura
+		// previa" de mas abajo, y el corte que SI se inserto en la base
+		// quedaria para siempre sin `fin`, exactamente la evidencia que esta
+		// tabla existe para no perder.
+		id, err := res.LastInsertId()
+		if err != nil {
+			return fmt.Errorf("no se pudo obtener el id del corte recien insertado: %w", err)
+		}
 		db.openID[dev] = id
 		return nil
 
