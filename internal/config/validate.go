@@ -198,17 +198,21 @@ func ValidateDevice(d *device.Device) error {
 	// offset de protocolo). Pero nadie validaba la de PUBLICACION: en modo
 	// compacto las variables se reempacan contiguas desde publicar.base, y
 	// el bloque de diagnostico ocupa publicar.diagnostico en adelante --
-	// ninguna de las dos pasa por el chequeo de arriba. Las dos se calculan
-	// con aritmetica de uint16 mas abajo (PublishedRange, Store.New): una
-	// base o un diagnostico suficientemente cerca de 65535 desborda esa
+	// ninguna de las dos pasa por el chequeo de arriba. Store.New SI calcula
+	// esas dos direcciones con aritmetica de uint16 (el acumulador "off" del
+	// modo compacto, la escritura del bloque de diagnostico en writeDiag):
+	// una base o un diagnostico suficientemente cerca de 65535 desborda esa
 	// aritmetica en silencio, exactamente como la direccion de lectura
-	// desbordaba antes de que existiera el chequeo de arriba. Verificado:
-	// una base de 65530 con cuatro variables de 32 bits (8 registros) pasa
-	// sin esto y la cuarta termina publicando en la direccion 0; un
-	// diagnostico en 65535 con variables de sobra para que diagRegs no de
-	// cero tambien pasa, y el propio desborde de diagHi (mas abajo) da un
-	// numero MENOR a diagLo, que derrota el chequeo de solapamiento con las
-	// variables publicadas (asume diagLo < diagHi).
+	// desbordaba antes de que existiera el chequeo de arriba. (PublishedRange
+	// ya NO calcula en uint16 -- paso a aritmetica de enteros porque esa
+	// misma aritmetica de 16 bits le hacia perder un choque real de
+	// direcciones entre dos equipos; ver su comentario mas arriba en este
+	// archivo.) Verificado: una base de 65530 con cuatro variables de 32
+	// bits (8 registros) pasa sin esto y la cuarta termina publicando en la
+	// direccion 0; un diagnostico en 65535 con variables de sobra para que
+	// diagRegs no de cero tambien pasa, y el propio desborde de diagHi (mas
+	// abajo) da un numero MENOR a diagLo, que derrota el chequeo de
+	// solapamiento con las variables publicadas (asume diagLo < diagHi).
 	if d.Publish.Mode == device.Compact {
 		n := 0
 		for _, v := range d.Variables {
