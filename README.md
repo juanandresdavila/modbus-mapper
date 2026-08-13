@@ -92,6 +92,16 @@ variables:
      testigo: {min: 45, max: 55}}
 ```
 
+`poleo.gracia` es una protección **por variable**, para microcortes previstos
+de una variable puntual: mientras la falla dure menos que `gracia`, se sigue
+publicando el último valor bueno como válido y el episodio queda anotado como
+microcorte (no como corte). No aplica en dos casos, a propósito: cuando el
+equipo entero está inalcanzable (enlace caído, o nunca se logró conectar —
+ahí no hay "una variable fallando", está caído el equipo completo) ni antes
+de la primera lectura buena de cualquier variable (sin ningún valor bueno
+retenido todavía, "seguir publicando el último valor" no tiene con qué
+cumplirse).
+
 Campos de cada variable:
 
 | Campo | Significado |
@@ -148,7 +158,12 @@ los holding registers se chequean por separado, porque son espacios
 independientes), el bloque de diagnóstico solapado con una variable publicada,
 un tipo, orden de bytes o función Modbus desconocidos, una función de
 escritura, o una dirección que se sale de `[0, 65535]` después de aplicar el
-offset.
+offset — tanto la dirección de **lectura** (`addr` + `offset_protocolo`) como
+la de **publicación** (`publicar.base` en modo compacto, y el propio
+`publicar.diagnostico` con su bloque) se validan: una base o un diagnóstico
+demasiado cerca del tope de 65535 se rechaza en vez de envolver en silencio y
+terminar publicando una variable — o el bloque de diagnóstico entero — encima
+de otra.
 
 ## Compilar y correr
 
@@ -229,8 +244,16 @@ arrancado, o mal configurado y sin lograr conectar nunca — publica estado `3`
 campo en memoria coincide numéricamente con "OK", así que sin este cuidado un
 equipo que jamás respondió se vería sano en el mapa hasta su primer ciclo
 bueno. `+4` y `+5` están pensados para que una alarma en el SCADA no tenga que
-desarmar la máscara bit a bit; el epoch de `+0..1` es la otra mitad de esa
-alarma (dato inválido, o dato viejo aunque la máscara diga OK).
+desarmar la máscara bit a bit.
+
+El epoch de `+0..1` es el **latido del gateway**: se actualiza en TODOS los
+ciclos, terminen o no en una lectura buena — es la prueba de que el poller de
+ese equipo sigue vivo, no de que el dato sea fresco. Es un contrato con el
+SCADA (tags ya configurados leen este campo) y no se le cambia el
+significado. Para medir la antigüedad real del dato — la otra mitad de la
+alarma, que sí tiene que reflejar un equipo caído — usar `edad_dato_s` del
+endpoint `/api/salud`, más abajo: son dos señales relacionadas pero
+distintas, con dos usos distintos.
 
 Ante una lectura fallida el gateway **retiene el último valor bueno** de esa
 variable — nunca publica `0` ni `NaN` — y baja su bit en la máscara. La
@@ -267,11 +290,20 @@ cuenta de que algo dejó de actualizarse. Por equipo devuelve:
 un ciclo **y** que ese ciclo haya sido `estado == 0` (OK) — así que es
 `false` tanto para un equipo que está fallando ahora mismo como para uno que
 **nunca respondió**. `edad_dato_s` distingue esos dos casos: vale `-1` como
-centinela mientras no haya ningún ciclo publicado todavía, y a partir del
-primer ciclo pasa a ser la antigüedad real del último dato en segundos. Un
-`-1` sostenido es la señal de que el equipo jamás llegó a completar un ciclo;
-una edad que crece sin parar es la señal de un equipo que respondía y dejó de
-hacerlo.
+centinela mientras no haya habido **ninguna lectura buena todavía** (de
+ninguna variable), y a partir de la primera pasa a ser la antigüedad real del
+último dato bueno en segundos.
+
+Importante: `edad_dato_s` se mide contra el último ciclo que trajo **al
+menos una lectura buena**, no contra el epoch del bloque de diagnóstico
+Modbus (`+0..1`, el latido — ver más arriba). Son dos cosas a propósito
+distintas: si se midiera contra el latido, un equipo caído mientras el
+gateway sigue vivo y poleando publicaría una edad clavada cerca de cero para
+siempre (el latido se sigue actualizando aunque las lecturas fallen todas),
+justo lo contrario de lo que este endpoint existe para avisar. Con
+`edad_dato_s` basado en la última lectura buena: un `-1` sostenido es la
+señal de que el equipo jamás llegó a dar un dato bueno; una edad que crece
+sin parar es la señal de un equipo que respondía y dejó de hacerlo.
 
 ## Por qué el gateway no escribe
 

@@ -163,6 +163,16 @@ dejan de salir.
   anotado igual como microcorte. Equipos que tienen microcortes previstos por
   diseño llenarían el registro de ruido; ignorarlos del todo perdería la
   evidencia de que el equipo se porta así.
+- **La gracia nunca aplica cuando el equipo entero está inalcanzable**, ni
+  antes de la primera lectura buena de cualquier variable. Está pensada para
+  microcortes por variable, no para el enlace caído completo: si un ciclo con
+  el equipo inalcanzable pasara por la gracia igual que una variable
+  puntual, un arranque que nunca llega a conectar (o una caída de enlace en
+  régimen) publicaría la máscara "todo OK" -- con `0.0` marcado como válido en
+  el peor caso -- durante toda la ventana de gracia. `poller.Poller.poll`
+  distingue "enlace caído" de "falló una variable" (ver Gotchas del poleo) y
+  le pasa esa señal explícita a `Machine.Step`; la máquina de estados no la
+  infiere de la máscara sola.
 - **Si un episodio escala a corte real, no se anota además como microcorte.** El
   corte retroactivo ya lo cubre; anotarlo dos veces cuenta el mismo evento dos
   veces en cualquier estadística.
@@ -222,6 +232,15 @@ Cosas que se aprenden rompiendo algo en una planta.
   linux` del CI es lo que lo detecta.
 - **Los HTML se embeben con `go:embed`.** El binario tiene que seguir siendo un
   solo archivo para copiar.
+- **La conexión SQLite de `internal/history` se abre con `SetMaxOpenConns(1)`
+  y `PRAGMA busy_timeout`.** Los pollers arrancan en un bucle apretado, así
+  que sus tickers quedan prácticamente alineados y todos terminan escribiendo
+  en el mismo instante, ciclo tras ciclo — con el pool de conexiones de
+  `database/sql` sin acotar, eso midió 65% de escrituras perdidas con
+  "database is locked" (6 equipos a 1 Hz). `busy_timeout` además es una
+  propiedad *por conexión*: con una sola conexión física el seteo vale para
+  todo lo que el proceso haga contra la base, sin depender de en cuál
+  conexión del pool cayó cada consulta.
 
 ## Gotchas del cliente SCADA
 
