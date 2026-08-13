@@ -1,6 +1,7 @@
 package config
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -266,5 +267,70 @@ func TestValidateBitsOffsetDoesNotAffectRegistersVariable(t *testing.T) {
 	d.BitsOffset = &bits
 	if err := ValidateDevice(d); err != nil {
 		t.Fatalf("un offset de bits invalido no tiene que afectar a una variable de registros: %v", err)
+	}
+}
+
+// --- Validacion adicional (Important de la revision): las direcciones
+// PUBLICADAS tampoco se validaban -- ni la base del modo compacto ni el
+// bloque de diagnostico. Lo de arriba valida la direccion de LECTURA
+// (Addr + offset de protocolo); esto es la otra mitad. ---
+
+// Repro exacto del hallazgo: una base compacta de 65530 con cuatro
+// variables de 32 bits (8 registros en total) pasaba la validacion antes
+// del fix, y la cuarta variable terminaba publicando en la direccion 0 (el
+// desborde de uint16 envuelto en silencio).
+func TestValidateRejectsCompactBaseOverflow(t *testing.T) {
+	d := validDevice("AMB", 1, 65530, 30)
+	d.Variables = []device.Variable{
+		{Name: "a", FC: 3, Addr: 0, Type: device.Float32, Order: device.ABCD, Scale: 1},
+		{Name: "b", FC: 3, Addr: 2, Type: device.Float32, Order: device.ABCD, Scale: 1},
+		{Name: "c", FC: 3, Addr: 4, Type: device.Float32, Order: device.ABCD, Scale: 1},
+		{Name: "d", FC: 3, Addr: 6, Type: device.Float32, Order: device.ABCD, Scale: 1},
+	}
+	err := ValidateDevice(d)
+	if err == nil {
+		t.Fatal("una base compacta de 65530 con 4 variables de 32 bits (8 registros) tiene que dar error")
+	}
+	if !strings.Contains(err.Error(), "publicar.base") {
+		t.Fatalf("el error tiene que nombrar publicar.base (el campo a corregir): %v", err)
+	}
+}
+
+// Repro exacto del hallazgo: un bloque de diagnostico en 65535 con
+// variables de sobra para que diagRegs no de cero pasaba la validacion,
+// envolvia, y el propio desborde de diagHi (menor que diagLo) derrotaba el
+// chequeo de solapamiento con las variables publicadas en la base 0 --
+// registros de diagnostico escritos encima de datos de proceso, en
+// silencio y con valores plausibles.
+func TestValidateRejectsDiagnosticBlockOverflow(t *testing.T) {
+	d := validDevice("AMB", 1, 0, 65535)
+	d.Variables = nil
+	for i := 0; i < 20; i++ {
+		d.Variables = append(d.Variables, device.Variable{
+			Name: fmt.Sprintf("v%d", i), FC: 3, Addr: uint16(i * 2),
+			Type: device.Float32, Order: device.ABCD, Scale: 1,
+		})
+	}
+	err := ValidateDevice(d)
+	if err == nil {
+		t.Fatal("un bloque de diagnostico en 65535 (con variables de sobra para que diagRegs no " +
+			"de cero) tiene que dar error")
+	}
+	if !strings.Contains(err.Error(), "publicar.diagnostico") {
+		t.Fatalf("el error tiene que nombrar publicar.diagnostico (el campo a corregir): %v", err)
+	}
+}
+
+// Caso legitimo cerca del limite: una base compacta que termina JUSTO en el
+// ultimo registro valido (65535) no tiene que dar error -- la validacion
+// nueva no puede ser mas estricta que el rango real de Modbus.
+func TestValidateAllowsCompactBaseEndingExactlyAtLimit(t *testing.T) {
+	d := validDevice("AMB", 1, 65534, 0) // diagnostico en 0, lejos, para no interferir
+	d.Variables = []device.Variable{
+		{Name: "a", FC: 3, Addr: 0, Type: device.Float32, Order: device.ABCD, Scale: 1},
+	}
+	if err := ValidateDevice(d); err != nil {
+		t.Fatalf("una base compacta de 65534 con una sola variable de 32 bits (termina justo en "+
+			"65535, el ultimo registro valido) no tiene que dar error: %v", err)
 	}
 }

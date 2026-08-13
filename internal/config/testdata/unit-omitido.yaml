@@ -1,0 +1,21 @@
+equipo:
+  nombre: UNIT-OMITIDO
+  descripcion: Fixture - tres variables contiguas del mismo esclavo real, una con el unit omitido
+
+conexion:
+  host: 192.0.2.23
+  puerto: 502
+
+poleo:
+  intervalo: 1s
+
+publicar:
+  unit: 5
+  modo: compacto
+  base: 0
+  diagnostico: 30
+
+variables:
+  - {nombre: V1, unit: 5, fc: 3, addr: 0, tipo: float32, orden: ABCD}
+  - {nombre: V2,          fc: 3, addr: 2, tipo: float32, orden: ABCD}
+  - {nombre: V3, unit: 5, fc: 3, addr: 4, tipo: float32, orden: ABCD}

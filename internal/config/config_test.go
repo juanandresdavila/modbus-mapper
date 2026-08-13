@@ -109,3 +109,42 @@ func TestLoadDirPropagatesFileError(t *testing.T) {
 		t.Fatalf("el error tiene que nombrar el archivo que fallo: %v", err)
 	}
 }
+
+// --- Important de la revision: el valor por defecto del unit (esclavo
+// Modbus omitido en el YAML) se tiene que resolver UNA SOLA VEZ, al cargar
+// la configuracion, no cada vez que algo lo necesita. testdata/unit-omitido.yaml
+// tiene tres variables contiguas del mismo esclavo real (unit 5): V1 y V3
+// lo declaran explicito, V2 lo omite. ---
+
+func TestLoadDeviceResolvesOmittedUnitToDeviceDefault(t *testing.T) {
+	d, err := LoadDevice("testdata/unit-omitido.yaml")
+	if err != nil {
+		t.Fatalf("no carga: %v", err)
+	}
+	for _, v := range d.Variables {
+		if v.Unit != 5 {
+			t.Fatalf("variable %s: el unit omitido tiene que resolverse al del equipo (5), quedo en %d",
+				v.Name, v.Unit)
+		}
+	}
+}
+
+// Repro exacto del hallazgo: si el 0 crudo (unit omitido) llegara sin
+// resolver hasta GroupBlocks, V2 agruparia bajo una clave de esclavo
+// distinta a V1 y V3 (que declaran unit=5 explicito) y el resultado serian
+// DOS bloques -- el segundo releyendo registros que el primero ya trajo --
+// en vez de una sola transaccion Modbus contra el mismo esclavo real.
+func TestLoadDeviceOmittedUnitGroupsIntoSingleBlock(t *testing.T) {
+	d, err := LoadDevice("testdata/unit-omitido.yaml")
+	if err != nil {
+		t.Fatalf("no carga: %v", err)
+	}
+	blocks := device.GroupBlocks(d, 125)
+	if len(blocks) != 1 {
+		t.Fatalf("las 3 variables contiguas del mismo esclavo (V2 con el unit omitido) tienen que "+
+			"agrupar en un solo bloque, hubo %d", len(blocks))
+	}
+	if len(blocks[0].Vars) != 3 {
+		t.Fatalf("el bloque tiene que cubrir las 3 variables, cubre %d", len(blocks[0].Vars))
+	}
+}

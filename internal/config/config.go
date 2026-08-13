@@ -114,9 +114,24 @@ func LoadDevice(path string) (*device.Device, error) {
 		},
 	}
 	for _, v := range f.Variables {
+		// El esclavo de la variable, si el YAML lo omite (v.Unit == 0), es
+		// el del equipo (d.Publish.Unit): se resuelve ACA, una sola vez al
+		// cargar la configuracion, no cada vez que algo necesita el unit de
+		// una variable. Antes se dejaba el 0 crudo hasta el momento de leer
+		// (internal/poller), pero device.GroupBlocks agrupa bloques ANTES de
+		// eso -- agrupaba con el 0 sin resolver, asi que una variable con el
+		// campo omitido nunca quedaba en el mismo bloque que otra del mismo
+		// esclavo declarada explicita, duplicando una transaccion Modbus que
+		// se podia haber leido en una sola. Resolver aca hace que todo lo
+		// que vea esta variable de aca en adelante (agrupacion, poleo,
+		// publicacion) vea siempre el valor ya resuelto.
+		unit := v.Unit
+		if unit == 0 {
+			unit = d.Publish.Unit
+		}
 		nv := device.Variable{
 			Name:  v.Name,
-			Unit:  v.Unit,
+			Unit:  unit,
 			FC:    v.FC,
 			Addr:  v.Addr,
 			Type:  device.DataType(v.Type),

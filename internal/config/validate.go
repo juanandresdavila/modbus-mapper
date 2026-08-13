@@ -21,7 +21,6 @@ func diagRegs(n int) uint16 {
 // de direcciones completamente distinto -- ver PublishedCoilRange.
 func PublishedRange(d *device.Device) (lo, hi uint16) {
 	lo, hi = d.Publish.Diag, d.Publish.Diag+diagRegs(len(d.Variables))
-	first := true
 	for _, v := range d.Variables {
 		if v.Type == device.Bool {
 			continue // los bool viven en el espacio de coils, no de holding
@@ -33,11 +32,6 @@ func PublishedRange(d *device.Device) (lo, hi uint16) {
 			a = d.Publish.Base + publishOffset(d, v.Name)
 		}
 		b := a + uint16(v.Type.Registers())
-		if first {
-			lo, hi = min16(lo, a), max16(hi, b)
-			first = false
-			continue
-		}
 		lo, hi = min16(lo, a), max16(hi, b)
 	}
 	return lo, hi
@@ -134,9 +128,11 @@ func ValidateDevice(d *device.Device) error {
 		default:
 			return fmt.Errorf("%s/%s: funcion Modbus desconocida: %d", d.Name, v.Name, v.FC)
 		}
-		if v.Type.Registers() == 0 {
-			return fmt.Errorf("%s/%s: tipo de dato desconocido: %q", d.Name, v.Name, v.Type)
-		}
+		// DataType.Registers() no distingue un tipo conocido de uno
+		// desconocido: su default devuelve 1 para cualquier string que no
+		// matchee Int32/Uint32/Float32, nunca 0. El switch de abajo es el
+		// unico chequeo real de que v.Type es alguno de los tipos que este
+		// programa entiende.
 		switch v.Type {
 		case device.Int16, device.Uint16, device.Int32, device.Uint32, device.Float32, device.Bool:
 		default:
@@ -177,20 +173,66 @@ func ValidateDevice(d *device.Device) error {
 				d.Name, v.Name, v.Witness.Min, v.Witness.Max)
 		}
 	}
-	// El bloque de diagnostico no puede pisar variables publicadas.
-	diagLo := d.Publish.Diag
-	diagHi := diagLo + diagRegs(len(d.Variables))
+
+	// Lo de arriba valida la direccion de LECTURA de cada variable (Addr +
+	// offset de protocolo). Pero nadie validaba la de PUBLICACION: en modo
+	// compacto las variables se reempacan contiguas desde publicar.base, y
+	// el bloque de diagnostico ocupa publicar.diagnostico en adelante --
+	// ninguna de las dos pasa por el chequeo de arriba. Las dos se calculan
+	// con aritmetica de uint16 mas abajo (PublishedRange, Store.New): una
+	// base o un diagnostico suficientemente cerca de 65535 desborda esa
+	// aritmetica en silencio, exactamente como la direccion de lectura
+	// desbordaba antes de que existiera el chequeo de arriba. Verificado:
+	// una base de 65530 con cuatro variables de 32 bits (8 registros) pasa
+	// sin esto y la cuarta termina publicando en la direccion 0; un
+	// diagnostico en 65535 con variables de sobra para que diagRegs no de
+	// cero tambien pasa, y el propio desborde de diagHi (mas abajo) da un
+	// numero MENOR a diagLo, que derrota el chequeo de solapamiento con las
+	// variables publicadas (asume diagLo < diagHi).
+	if d.Publish.Mode == device.Compact {
+		n := 0
+		for _, v := range d.Variables {
+			if v.Type != device.Bool {
+				n++
+			}
+		}
+		total := n * 2 // todo se publica como Float32: 2 registros por variable
+		end := int(d.Publish.Base) + total
+		if end > 0x10000 {
+			return fmt.Errorf("%s: el modo compacto publica %d variables (%d registros) desde "+
+				"publicar.base=%d, ocupa hasta el registro %d, fuera del rango valido de Modbus "+
+				"[0-65535]: bajá publicar.base o repartí las variables en mas de un equipo",
+				d.Name, n, total, d.Publish.Base, end-1)
+		}
+	}
+	if end := int(d.Publish.Diag) + int(diagRegs(len(d.Variables))); end > 0x10000 {
+		return fmt.Errorf("%s: el bloque de diagnostico desde publicar.diagnostico=%d ocupa %d "+
+			"registros y termina en %d, fuera del rango valido de Modbus [0-65535]: bajá "+
+			"publicar.diagnostico", d.Name, d.Publish.Diag, diagRegs(len(d.Variables)), end-1)
+	}
+
+	// El bloque de diagnostico no puede pisar variables publicadas. En
+	// aritmetica de enteros, no de uint16: los dos checks de arriba ya
+	// garantizan que diagHi y el rango compacto no se pasan de 65536, pero
+	// 65536 (exclusivo, "hasta el registro 65535 inclusive") sigue sin
+	// entrar en un uint16 -- el propio chequeo de solapamiento tiene que
+	// poder representarlo sin envolver, o un bloque de diagnostico
+	// legitimo que llegue justo hasta el limite queda comparado con un
+	// diagHi que envolvio a un numero chico y el chequeo deja de ver
+	// solapamientos reales.
+	diagLo := int(d.Publish.Diag)
+	diagHi := diagLo + int(diagRegs(len(d.Variables)))
 	for _, v := range d.Variables {
 		if v.Type == device.Bool {
 			continue
 		}
-		var a uint16
+		var a int
 		if d.Publish.Mode == device.Mirror {
-			a = uint16(int(v.Addr) + d.OffsetFor(v))
+			a = int(v.Addr) + d.OffsetFor(v)
 		} else {
-			a = d.Publish.Base + publishOffset(d, v.Name)
+			a = int(d.Publish.Base) + int(publishOffset(d, v.Name))
 		}
-		b := a + uint16(v.Type.Registers())
+		b := a + v.Type.Registers()
 		if a < diagHi && diagLo < b {
 			return fmt.Errorf("%s: el bloque de diagnostico (%d-%d) pisa a la variable %s (%d-%d)",
 				d.Name, diagLo, diagHi-1, v.Name, a, b-1)
