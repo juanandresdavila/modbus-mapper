@@ -32,6 +32,14 @@ type keyed struct {
 // Recibe el equipo entero (no solo el slice de variables) porque cada
 // variable puede necesitar un desplazamiento de protocolo distinto segun su
 // espacio de direcciones -- ver Device.OffsetFor.
+//
+// v.Unit se usa tal cual, SIN resolver el 0 (esclavo omitido en el YAML) al
+// unit del equipo: esa resolucion tiene que haber pasado ya, una sola vez, al
+// cargar la configuracion (internal/config.LoadDevice). Si se hiciera aca en
+// cambio de aca, seria demasiado tarde: dos variables del mismo esclavo real,
+// una con el campo explicito y otra omitido, agruparian bajo claves distintas
+// (el valor explicito contra 0) y terminarian en dos bloques -- dos
+// transacciones Modbus contra el mismo esclavo en vez de una.
 func GroupBlocks(d *Device, maxRegs uint16) []Block {
 	if len(d.Variables) == 0 {
 		return nil

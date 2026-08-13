@@ -24,6 +24,21 @@ func TestDecodeFloat32CDAB(t *testing.T) {
 	}
 }
 
+// Minor de la revision (grupo C): DCBA (orden de bytes totalmente invertido,
+// ni ABCD ni word-swapped) es una opcion publicada del formato -- ver
+// README, tabla de campos de variables -- sin ninguna cobertura.
+func TestDecodeFloat32DCBA(t *testing.T) {
+	// Mismo valor (50.0 = 0x42480000 big-endian/ABCD) con los 4 bytes en
+	// orden totalmente invertido.
+	got, err := Decode(Float32, DCBA, []byte{0x00, 0x00, 0x48, 0x42}, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if math.Abs(got-50.0) > 1e-6 {
+		t.Fatalf("se esperaba 50.0, hubo %v", got)
+	}
+}
+
 func TestDecodeInt16WithScale(t *testing.T) {
 	// Un sensor entrega decimas de una unidad de ingenieria: 8000 * 0.1 = 800.0
 	got, _ := Decode(Int16, ABCD, []byte{0x1F, 0x40}, 0.1)

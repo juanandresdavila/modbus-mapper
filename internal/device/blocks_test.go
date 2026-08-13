@@ -76,6 +76,34 @@ func TestGroupBlocksRespectsMax(t *testing.T) {
 	}
 }
 
+// Minor de la revision (grupo C): TestGroupBlocksRespectsMax de arriba
+// verifica el tope de un bloque, pero no que TODAS las variables terminen
+// cubiertas por ALGUN bloque. No hay bug hoy (esta verificado), pero faltaba
+// el candado: una variable que se cayera de todos los bloques (por ejemplo,
+// un futuro cambio que rompa el corte al pasarse de maxRegs) nunca se
+// leeria, en silencio -- ni siquiera aparece como excepcion Modbus, el
+// gateway simplemente nunca la pide.
+func TestGroupBlocksCoversEveryVariable(t *testing.T) {
+	var vars []Variable
+	for i := 0; i < 100; i++ {
+		vars = append(vars, Variable{Name: "v", Unit: 1, FC: 3, Addr: uint16(i * 2), Type: Float32})
+	}
+	blocks := GroupBlocks(devWithOffset(vars, 0), 125)
+
+	seen := make([]int, len(vars))
+	for _, b := range blocks {
+		for _, idx := range b.Vars {
+			seen[idx]++
+		}
+	}
+	for i, n := range seen {
+		if n != 1 {
+			t.Fatalf("variable %d cubierta %d veces (se esperaba exactamente 1): en 0 esa variable "+
+				"nunca se leeria; en mas de 1, alguna lectura Modbus seria redundante", i, n)
+		}
+	}
+}
+
 func TestGroupBlocksAppliesOffset(t *testing.T) {
 	// Convencion de fabricante: direcciones 40000+, offset -40000. Con un
 	// solo offset general declarado, tiene que aplicarse igual que siempre
