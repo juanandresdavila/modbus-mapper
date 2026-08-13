@@ -32,15 +32,21 @@ type Machine struct {
 	grace time.Duration
 
 	failSince []time.Time // por variable, cuando empezo a fallar (cero = no falla)
-	// everGood: hubo alguna lectura buena, de cualquier variable, en algun
-	// ciclo hasta ahora (incluido el que se esta procesando). Una vez en
-	// true queda pegado -- si el equipo ya probo que puede dar datos
-	// buenos, una falla nueva de cualquier variable vuelve a la gracia de
-	// siempre. Antes de la primera lectura buena, "seguir publicando el
-	// ultimo valor" no significa nada (no hay ningun valor retenido: el
-	// store todavia tiene el cero inicial), asi que la gracia no puede
-	// aplicar por mas que el grace configurado sea generoso.
-	everGood     bool
+	// everGood: por VARIABLE (no por equipo), si esa variable puntual dio
+	// alguna vez un dato bueno, en algun ciclo hasta ahora (incluido el que
+	// se esta procesando). Una vez en true queda pegado para esa variable
+	// -- si ya probo que puede dar datos buenos, una falla nueva de ESA
+	// variable vuelve a la gracia de siempre. Antes de su primera lectura
+	// buena, la gracia no puede cubrirla aunque OTRAS variables del mismo
+	// equipo si esten respondiendo bien: "seguir publicando el ultimo
+	// valor" no significa nada para una variable que nunca dio un valor
+	// propio (el store todavia tiene el cero inicial para ella). Es la
+	// correccion del hallazgo de la re-revision: antes esto era un flag
+	// unico por Machine, y una variable que jamas respondio (dos de trece,
+	// en el caso verificado) quedaba cubierta por la gracia igual mientras
+	// las otras once si daban dato, publicando su cero inicial como valido
+	// durante la ventana de gracia.
+	everGood     []bool
 	inOutage     bool
 	outageVars   map[string]bool
 	outageCycles int
@@ -58,6 +64,7 @@ func NewMachine(names []string, grace time.Duration) *Machine {
 		names:      names,
 		grace:      grace,
 		failSince:  make([]time.Time, len(names)),
+		everGood:   make([]bool, len(names)),
 		outageVars: map[string]bool{},
 		microVars:  map[string]bool{},
 	}
@@ -81,18 +88,6 @@ func (m *Machine) allOK(mask []uint16) bool {
 	return true
 }
 
-// anyGood dice si al menos una variable esta OK en mask. Es el complemento de
-// allOK: alcanza con que UNA variable haya dado un dato bueno para que "hubo
-// una lectura buena este ciclo" sea cierto.
-func (m *Machine) anyGood(mask []uint16) bool {
-	for i := range m.names {
-		if m.bit(mask, i) {
-			return true
-		}
-	}
-	return false
-}
-
 // Step procesa un ciclo. Devuelve la mascara efectiva a publicar y los
 // eventos. unreachable distingue "el equipo entero no respondio este ciclo"
 // (enlace caido, o nunca se pudo conectar) de "una o mas variables fallaron
@@ -104,22 +99,10 @@ func (m *Machine) Step(ts time.Time, raw []uint16, unreachable bool) ([]uint16, 
 	eff := make([]uint16, (n+15)/16)
 	var failedNow []string
 
-	// Ver el comentario de Machine.everGood: se actualiza ANTES del loop de
-	// gracia (no despues) para que, si en ESTE mismo ciclo alguna variable
-	// dio un dato bueno mientras otra fallaba, esa otra variable ya pueda
-	// beneficiarse de la gracia -- es el caso normal de un microcorte de una
-	// sola variable, con las demas respondiendo bien en el mismo ciclo.
-	// Nunca se marca en base a un ciclo inalcanzable: ahi raw ya viene en
-	// cero (ningun bit puede estar prendido), pero igual se excluye
-	// explicitamente para que la intencion quede clara sin depender de esa
-	// coincidencia.
-	if !unreachable && !m.everGood && m.anyGood(raw) {
-		m.everGood = true
-	}
-
 	for i := range m.names {
 		if m.bit(raw, i) {
 			m.failSince[i] = time.Time{}
+			m.everGood[i] = true
 			eff[i/16] |= 1 << (i % 16)
 			continue
 		}
@@ -130,10 +113,11 @@ func (m *Machine) Step(ts time.Time, raw []uint16, unreachable bool) ([]uint16, 
 		// en dos casos: (1) un ciclo con el equipo entero inalcanzable --
 		// esta pensada para microcortes por variable, no para cubrir la
 		// caida del enlace completo -- y (2) antes de la primera lectura
-		// buena de CUALQUIER variable del equipo, porque sin un valor
-		// retenido "seguir publicando el ultimo valor" no significa nada (el
-		// store todavia tiene el cero inicial para esa variable).
-		if !unreachable && m.everGood && m.grace > 0 && ts.Sub(m.failSince[i]) <= m.grace {
+		// buena de ESTA MISMA variable (m.everGood[i], no un flag por
+		// equipo: que OTRA variable del equipo si este respondiendo bien no
+		// alcanza, sin un valor propio retenido "seguir publicando el
+		// ultimo valor" no significa nada para esta variable puntual).
+		if !unreachable && m.everGood[i] && m.grace > 0 && ts.Sub(m.failSince[i]) <= m.grace {
 			eff[i/16] |= 1 << (i % 16)
 		} else {
 			failedNow = append(failedNow, m.names[i])
