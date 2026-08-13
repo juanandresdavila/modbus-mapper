@@ -165,6 +165,46 @@ func TestLastGoodEpochDoesNotAdvanceOnZeroMaskEvenWithPartialValues(t *testing.T
 	}
 }
 
+// El contrato del bloque de diagnostico Modbus (writeDiag) es que los
+// registros +0/+1 publican Epoch -- el latido del gateway -- y NO
+// LastGoodEpoch -- la ultima lectura buena. Ningun test de arriba lo fija:
+// comparan Snapshot.Epoch contra Snapshot.LastGoodEpoch entre si, o leen el
+// bloque de diagnostico con un escenario (TestCompactLayoutIsAContract)
+// donde las dos marcas coinciden -- un solo ciclo, todo OK, epoch ==
+// lastGoodEpoch -- asi que si alguien cambiara writeDiag para escribir
+// lastGoodEpoch en vez de epoch, esos registros seguirian dando el mismo
+// numero y ningun test lo notaria. Este arma un ciclo bueno seguido de uno
+// fallado para que las dos marcas queden en valores DISTINTOS, y verifica
+// contra lo que devuelve ReadHolding -- el mismo camino que usa el SCADA --
+// que ahi esta el latido, no la ultima lectura buena.
+func TestDiagBlockPublishesHeartbeatNotLastGoodEpoch(t *testing.T) {
+	s := New([]*device.Device{ambientDevice()})
+	s.Update("AMB", map[string]float64{"TempExterior": 25.5}, []uint16{0x1F}, 1, 1755000000, StatusOK)
+	// Ciclo fallado: el latido (Epoch) tiene que seguir avanzando a
+	// 1755000090 aunque no haya traido ningun dato bueno; LastGoodEpoch
+	// tiene que quedar congelado en 1755000000.
+	s.Update("AMB", nil, []uint16{0}, 2, 1755000090, StatusUnreachable)
+
+	snap := s.Snapshot("AMB")
+	if snap.Epoch == snap.LastGoodEpoch {
+		t.Fatalf("el escenario no distingue nada si las dos marcas coinciden: Epoch=%d LastGoodEpoch=%d",
+			snap.Epoch, snap.LastGoodEpoch)
+	}
+
+	// Diag=10 en ambientDevice: epoch en los registros 10-11 (word alto
+	// primero, ver writeDiag).
+	regs, ok := s.ReadHolding(1, 10, 2)
+	if !ok {
+		t.Fatal("no se pudo leer el bloque de diagnostico")
+	}
+	got := int64(regs[0])<<16 | int64(regs[1])
+	if got != snap.Epoch {
+		t.Fatalf("el bloque de diagnostico tiene que publicar el latido (Epoch=%d), no la ultima "+
+			"lectura buena (LastGoodEpoch=%d): los registros 10-11 dieron %d",
+			snap.Epoch, snap.LastGoodEpoch, got)
+	}
+}
+
 func TestReadOutOfRange(t *testing.T) {
 	s := New([]*device.Device{ambientDevice()})
 	if _, ok := s.ReadHolding(9, 0, 2); ok {
