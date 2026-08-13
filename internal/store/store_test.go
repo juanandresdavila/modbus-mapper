@@ -142,6 +142,29 @@ func TestLastGoodEpochFreezesWhenCycleHasNoGoodValues(t *testing.T) {
 	}
 }
 
+// Hallazgo de la re-revision: poll() puede devolver un mapa de valores NO
+// vacio (los bloques que alcanzo a decodificar antes de que el enlace se
+// cayera a mitad de ciclo) junto con una mascara efectiva en cero (Machine.Step
+// ya la fuerza asi para un ciclo inalcanzable, sea cual sea values). Si
+// LastGoodEpoch avanzara mirando values en vez de la mascara, un equipo con
+// un esclavo colgado que hace timeout todos los ciclos -- pero cuyos bloques
+// previos siguen respondiendo -- publicaria edad cerca de cero con estado no
+// alcanzable: el sintoma exacto que este campo existe para evitar.
+func TestLastGoodEpochDoesNotAdvanceOnZeroMaskEvenWithPartialValues(t *testing.T) {
+	s := New([]*device.Device{ambientDevice()})
+	s.Update("AMB", map[string]float64{"TempExterior": 25.5}, []uint16{0x1F}, 1, 1755000000, StatusOK)
+	// values trae un dato (un bloque previo al enlace caido decodifico
+	// bien), pero la mascara efectiva es CERO: es lo que Machine.Step
+	// produce en un ciclo inalcanzable, no importa que haya en values.
+	s.Update("AMB", map[string]float64{"Irradiancia": 999.0}, []uint16{0}, 2, 1755000090, StatusUnreachable)
+
+	snap := s.Snapshot("AMB")
+	if snap.LastGoodEpoch != 1755000000 {
+		t.Fatalf("LastGoodEpoch no puede avanzar con la mascara en cero, aunque values no este vacio: "+
+			"hubo %d, se esperaba que quedara congelado en 1755000000", snap.LastGoodEpoch)
+	}
+}
+
 func TestReadOutOfRange(t *testing.T) {
 	s := New([]*device.Device{ambientDevice()})
 	if _, ok := s.ReadHolding(9, 0, 2); ok {

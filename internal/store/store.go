@@ -49,10 +49,13 @@ type devState struct {
 	status      Status
 	failed      int
 	// lastGoodEpoch es el epoch del ULTIMO ciclo que trajo al menos una
-	// lectura buena (values no vacio en Update) -- a proposito distinto de
-	// epoch, que se actualiza TODOS los ciclos y es el latido del gateway
-	// (el contrato del bloque de diagnostico Modbus, que no se toca). Cero
-	// significa "nunca hubo ninguna lectura buena". Ver Snapshot.LastGoodEpoch.
+	// lectura buena (algun bit de mask en uno, en Update -- no que values
+	// venga no vacio: poll() puede llenar values parcialmente en un ciclo
+	// que igual termina con la mascara efectiva en cero, ver el comentario
+	// en Update) -- a proposito distinto de epoch, que se actualiza TODOS
+	// los ciclos y es el latido del gateway (el contrato del bloque de
+	// diagnostico Modbus, que no se toca). Cero significa "nunca hubo
+	// ninguna lectura buena". Ver Snapshot.LastGoodEpoch.
 	lastGoodEpoch int64
 }
 
@@ -142,6 +145,19 @@ func maskRegs(n int) int {
 	return (n + 15) / 16
 }
 
+// hasAnyBit dice si alguna palabra de la mascara tiene algun bit en uno --
+// "hubo al menos una lectura buena este ciclo", la version correcta de esa
+// pregunta (ver el comentario en Update). No distingue CUAL variable, alcanza
+// con saber que hubo alguna.
+func hasAnyBit(mask []uint16) bool {
+	for _, w := range mask {
+		if w != 0 {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Store) ensureHolding(unit byte) map[uint16]uint16 {
 	if s.holding[unit] == nil {
 		s.holding[unit] = map[uint16]uint16{}
@@ -213,7 +229,18 @@ func (s *Store) Update(devName string, values map[string]float64, mask []uint16,
 	// tenia: con epoch solo, la edad publicada quedaba clavada cerca de cero
 	// para un equipo caido mientras el gateway seguia poleando -- ver
 	// Snapshot.LastGoodEpoch y el endpoint de salud en internal/web.
-	if len(values) > 0 {
+	//
+	// El avance se basa en MASK (algun bit en uno), no en que values no este
+	// vacio: poll() puede llenar parcialmente el mapa de valores con los
+	// bloques que alcanzo a decodificar antes de que el enlace se cayera a
+	// mitad de ciclo, y ese values no vacio conviviria con mask en cero
+	// (Machine.Step ya fuerza la mascara efectiva a cero en un ciclo
+	// inalcanzable -- ver internal/poller). Si lastGoodEpoch avanzara con
+	// values solo, un equipo con un esclavo colgado que hace timeout todos
+	// los ciclos (algunos bloques previos si responden) publicaria edad
+	// cerca de cero con estado no alcanzable: el sintoma exacto que este
+	// campo existe para evitar.
+	if hasAnyBit(mask) {
 		ds.lastGoodEpoch = epoch
 	}
 
