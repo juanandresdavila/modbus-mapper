@@ -19,20 +19,36 @@ func diagRegs(n int) uint16 {
 // PublishedRange devuelve el rango de holding registers que ocupa el equipo,
 // incluido su bloque de diagnostico. No incluye coils: viven en un espacio
 // de direcciones completamente distinto -- ver PublishedCoilRange.
-func PublishedRange(d *device.Device) (lo, hi uint16) {
-	lo, hi = d.Publish.Diag, d.Publish.Diag+diagRegs(len(d.Variables))
+//
+// Aritmetica de enteros, no de uint16 -- lo mismo que el chequeo de
+// solapamiento diagnostico-contra-variables de ValidateDevice, y por la
+// misma razon (ver el comentario ahi). Una variable publicada justo en el
+// limite (un Float32 en 65534, por ejemplo, ocupa 65534-65535) hace que
+// a+registros valga exactamente 65536: un limite EXCLUSIVO perfectamente
+// valido, que no entra en un uint16. Calculado en uint16 eso envolvia a 0,
+// y esa variable desaparecia del rango calculado (max16 se quedaba con el
+// hi anterior, mas chico) -- dos equipos publicando exactamente esa misma
+// variable, en la misma direccion, pasaban ValidateDevice cada uno por su
+// lado (que si la valida bien, en enteros) y ValidateSet no veia el choque
+// real entre los dos, porque el rango que comparaba ya la habia perdido.
+// ValidateDevice ya rechaza cualquier variable individual que se pase de
+// 65535, asi que esta funcion nunca ve una direccion fuera de ese rango --
+// pero necesita poder representar el limite exclusivo de la de mas arriba
+// igual.
+func PublishedRange(d *device.Device) (lo, hi int) {
+	lo, hi = int(d.Publish.Diag), int(d.Publish.Diag)+int(diagRegs(len(d.Variables)))
 	for _, v := range d.Variables {
 		if v.Type == device.Bool {
 			continue // los bool viven en el espacio de coils, no de holding
 		}
-		var a uint16
+		var a int
 		if d.Publish.Mode == device.Mirror {
-			a = uint16(int(v.Addr) + d.OffsetFor(v))
+			a = int(v.Addr) + d.OffsetFor(v)
 		} else {
-			a = d.Publish.Base + publishOffset(d, v.Name)
+			a = int(d.Publish.Base) + int(publishOffset(d, v.Name))
 		}
-		b := a + uint16(v.Type.Registers())
-		lo, hi = min16(lo, a), max16(hi, b)
+		b := a + v.Type.Registers()
+		lo, hi = min(lo, a), max(hi, b)
 	}
 	return lo, hi
 }
@@ -43,20 +59,24 @@ func PublishedRange(d *device.Device) (lo, hi uint16) {
 // variables bool. Un equipo sin ningun coil devuelve el rango vacio [0,0),
 // que por construccion nunca se superpone con ningun otro rango (vacio o
 // no) -- asi ValidateSet no necesita un caso especial para "sin coils".
-func PublishedCoilRange(d *device.Device) (lo, hi uint16) {
+//
+// Aritmetica de enteros por la misma razon que PublishedRange: un coil en
+// la direccion 65535 (el limite) ocupa hasta el registro 65536 exclusivo,
+// que tampoco entra en un uint16.
+func PublishedCoilRange(d *device.Device) (lo, hi int) {
 	first := true
 	for _, v := range d.Variables {
 		if v.Type != device.Bool {
 			continue
 		}
-		a := coilAddr(d, v)
+		a := int(coilAddr(d, v))
 		b := a + 1 // un coil es un bit: nunca ocupa mas de una direccion
 		if first {
 			lo, hi = a, b
 			first = false
 			continue
 		}
-		lo, hi = min16(lo, a), max16(hi, b)
+		lo, hi = min(lo, a), max(hi, b)
 	}
 	return lo, hi
 }
@@ -280,17 +300,4 @@ func ValidateSet(devs []*device.Device) error {
 		}
 	}
 	return nil
-}
-
-func min16(a, b uint16) uint16 {
-	if a < b {
-		return a
-	}
-	return b
-}
-func max16(a, b uint16) uint16 {
-	if a > b {
-		return a
-	}
-	return b
 }

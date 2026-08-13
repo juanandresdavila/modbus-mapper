@@ -334,3 +334,93 @@ func TestValidateAllowsCompactBaseEndingExactlyAtLimit(t *testing.T) {
 			"65535, el ultimo registro valido) no tiene que dar error: %v", err)
 	}
 }
+
+// --- Hallazgo de la re-revision: PublishedRange/PublishedCoilRange (usadas
+// por ValidateSet para detectar choques ENTRE equipos) todavia calculaban en
+// aritmetica de uint16, igual que el chequeo de solapamiento diagnostico
+// tenia antes de arreglarse. El bug no es latente: dos equipos, cada uno
+// valido por separado, pueden pasar ValidateSet sin que el choque real entre
+// ellos se detecte. ---
+
+// Repro exacto del hallazgo: dos equipos en modo espejo, mismo unit, cada
+// uno publicando una variable Float32 en la direccion 65534 (ocupa
+// 65534-65535, el limite exacto del espacio de direcciones). Los dos pasan
+// ValidateDevice por separado (la variable individual esta perfectamente en
+// rango). Pero PublishedRange, en aritmetica de uint16, calculaba
+// a+registros = 65536 que envuelve a 0 -- la variable en 65534
+// desaparecia del rango calculado por completo (65534 quedaba MAYOR que el
+// hi calculado, asi que max16 se quedaba con el hi anterior, el del bloque
+// de diagnostico) -- y ValidateSet no veia el choque real: los dos equipos
+// intentan publicar exactamente la misma variable en la misma direccion.
+func TestValidateSetDetectsCollisionMaskedByRangeOverflow(t *testing.T) {
+	a := &device.Device{
+		Name:    "A",
+		Conn:    device.ConnConfig{Host: "192.0.2.1", Port: 502, Timeout: time.Second},
+		Poll:    device.PollConfig{Interval: time.Second, Watchdog: time.Minute},
+		Publish: device.PublishConfig{Unit: 1, Mode: device.Mirror, Diag: 100},
+		Variables: []device.Variable{
+			{Name: "x", FC: 3, Addr: 65534, Type: device.Float32, Order: device.ABCD, Scale: 1},
+		},
+	}
+	b := &device.Device{
+		Name:    "B",
+		Conn:    device.ConnConfig{Host: "192.0.2.2", Port: 502, Timeout: time.Second},
+		Poll:    device.PollConfig{Interval: time.Second, Watchdog: time.Minute},
+		Publish: device.PublishConfig{Unit: 1, Mode: device.Mirror, Diag: 200},
+		Variables: []device.Variable{
+			{Name: "y", FC: 3, Addr: 65534, Type: device.Float32, Order: device.ABCD, Scale: 1},
+		},
+	}
+	if err := ValidateDevice(a); err != nil {
+		t.Fatalf("A tiene que pasar la validacion individual: %v", err)
+	}
+	if err := ValidateDevice(b); err != nil {
+		t.Fatalf("B tiene que pasar la validacion individual: %v", err)
+	}
+	err := ValidateSet([]*device.Device{a, b})
+	if err == nil {
+		t.Fatal("A y B publican la misma variable en la misma direccion (65534-65535): " +
+			"ValidateSet tiene que detectar el choque")
+	}
+	if !strings.Contains(err.Error(), "A") || !strings.Contains(err.Error(), "B") {
+		t.Fatalf("el error tiene que nombrar los dos equipos: %v", err)
+	}
+}
+
+// El mismo repro, en el espacio de coils: PublishedCoilRange tiene la misma
+// aritmetica que PublishedRange, con el mismo riesgo de desborde en el
+// limite (65535 + 1 = 65536).
+func TestValidateSetDetectsCoilCollisionMaskedByRangeOverflow(t *testing.T) {
+	a := &device.Device{
+		Name:    "A",
+		Conn:    device.ConnConfig{Host: "192.0.2.1", Port: 502, Timeout: time.Second},
+		Poll:    device.PollConfig{Interval: time.Second, Watchdog: time.Minute},
+		Publish: device.PublishConfig{Unit: 1, Mode: device.Mirror, Diag: 100},
+		Variables: []device.Variable{
+			{Name: "coilX", FC: 1, Addr: 65535, Type: device.Bool, Order: device.ABCD, Scale: 1},
+		},
+	}
+	b := &device.Device{
+		Name:    "B",
+		Conn:    device.ConnConfig{Host: "192.0.2.2", Port: 502, Timeout: time.Second},
+		Poll:    device.PollConfig{Interval: time.Second, Watchdog: time.Minute},
+		Publish: device.PublishConfig{Unit: 1, Mode: device.Mirror, Diag: 200},
+		Variables: []device.Variable{
+			{Name: "coilY", FC: 1, Addr: 65535, Type: device.Bool, Order: device.ABCD, Scale: 1},
+		},
+	}
+	if err := ValidateDevice(a); err != nil {
+		t.Fatalf("A tiene que pasar la validacion individual: %v", err)
+	}
+	if err := ValidateDevice(b); err != nil {
+		t.Fatalf("B tiene que pasar la validacion individual: %v", err)
+	}
+	err := ValidateSet([]*device.Device{a, b})
+	if err == nil {
+		t.Fatal("A y B publican el mismo coil en la misma direccion (65535): " +
+			"ValidateSet tiene que detectar el choque")
+	}
+	if !strings.Contains(err.Error(), "A") || !strings.Contains(err.Error(), "B") {
+		t.Fatalf("el error tiene que nombrar los dos equipos: %v", err)
+	}
+}
