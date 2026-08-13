@@ -103,6 +103,45 @@ func TestRetainedValues(t *testing.T) {
 	}
 }
 
+// --- Important de la revision: la edad del dato tiene que medirse contra la
+// ultima lectura BUENA, no contra el epoch de cada ciclo (que es el latido
+// del gateway y se actualiza siempre, haya traido dato o no -- ver
+// internal/web/web.go). LastGoodEpoch es el campo nuevo que lo permite. ---
+
+func TestLastGoodEpochStartsAtZero(t *testing.T) {
+	s := New([]*device.Device{ambientDevice()})
+	if got := s.Snapshot("AMB").LastGoodEpoch; got != 0 {
+		t.Fatalf("un equipo recien creado no tuvo ninguna lectura buena todavia, LastGoodEpoch tiene que ser 0, hubo %d", got)
+	}
+}
+
+func TestLastGoodEpochAdvancesWithGoodValues(t *testing.T) {
+	s := New([]*device.Device{ambientDevice()})
+	s.Update("AMB", map[string]float64{"TempExterior": 25.5}, []uint16{0x1F}, 1, 1755000000, StatusOK)
+	if got := s.Snapshot("AMB").LastGoodEpoch; got != 1755000000 {
+		t.Fatalf("LastGoodEpoch tiene que reflejar el epoch del ciclo con dato bueno, hubo %d", got)
+	}
+}
+
+// Repro exacto del hallazgo: un ciclo sin NINGUN valor bueno (el equipo cayo)
+// sigue actualizando Epoch (el latido, el gateway sigue vivo) pero
+// LastGoodEpoch tiene que quedar CONGELADO en el ultimo ciclo que si trajo
+// dato -- no seguir el epoch de este ciclo fallido.
+func TestLastGoodEpochFreezesWhenCycleHasNoGoodValues(t *testing.T) {
+	s := New([]*device.Device{ambientDevice()})
+	s.Update("AMB", map[string]float64{"TempExterior": 25.5}, []uint16{0x1F}, 1, 1755000000, StatusOK)
+	s.Update("AMB", nil, []uint16{0}, 2, 1755000090, StatusUnreachable) // 90s despues, sin ningun dato bueno
+
+	snap := s.Snapshot("AMB")
+	if snap.Epoch != 1755000090 {
+		t.Fatalf("Epoch (el latido) tiene que seguir actualizandose todos los ciclos, hubo %d", snap.Epoch)
+	}
+	if snap.LastGoodEpoch != 1755000000 {
+		t.Fatalf("LastGoodEpoch tiene que quedar congelado en el ultimo ciclo con dato bueno (1755000000), "+
+			"hubo %d", snap.LastGoodEpoch)
+	}
+}
+
 func TestReadOutOfRange(t *testing.T) {
 	s := New([]*device.Device{ambientDevice()})
 	if _, ok := s.ReadHolding(9, 0, 2); ok {
@@ -117,6 +156,60 @@ func TestReadOutOfRange(t *testing.T) {
 	// que fallar entero, no devolver los dos primeros registros y listo.
 	if _, ok := s.ReadHolding(1, 14, 4); ok {
 		t.Fatal("un rango que empieza mapeado pero se sale del mapa no puede devolver ok")
+	}
+}
+
+// Minor de la revision (grupo A, aritmetica de direcciones): addr+i en
+// ReadHolding/ReadCoils se sumaba en uint16, que puede desbordar. Un rango
+// que arranca cerca del limite (addr=65530, count=10) pide direcciones
+// 65530..65539 -- un rango que NO EXISTE en Modbus, addr>65535 no es
+// representable -- pero la suma envuelta cae de vuelta en 0..3, que SI
+// estan mapeados (el bloque de diagnostico de ambientDevice empieza en 10,
+// pero cualquier direccion baja mapeada alcanza para el repro). Sin la
+// guarda, ReadHolding devolvia esos registros de vuelta como si fueran la
+// respuesta legitima al rango pedido.
+func TestReadHoldingRejectsRangeThatOverflowsUint16(t *testing.T) {
+	s := New([]*device.Device{ambientDevice()})
+	if _, ok := s.ReadHolding(1, 65530, 10); ok {
+		t.Fatal("un rango que se pasa de 65535 no puede devolver ok, aunque la suma envuelta " +
+			"caiga sobre direcciones mapeadas")
+	}
+}
+
+func TestReadCoilsRejectsRangeThatOverflowsUint16(t *testing.T) {
+	d := &device.Device{
+		Name:    "PROT",
+		Conn:    device.ConnConfig{Host: "h", Port: 502},
+		Poll:    device.PollConfig{Interval: time.Second},
+		Publish: device.PublishConfig{Unit: 1, Mode: device.Mirror, Diag: 41000},
+		Variables: []device.Variable{
+			{Name: "Coil", FC: 1, Addr: 5, Type: device.Bool, Order: device.ABCD, Scale: 1},
+		},
+	}
+	s := New([]*device.Device{d})
+	if _, ok := s.ReadCoils(1, 65530, 10); ok {
+		t.Fatal("un rango de coils que se pasa de 65535 no puede devolver ok, aunque la suma " +
+			"envuelta caiga sobre direcciones mapeadas")
+	}
+}
+
+// Un rango que llega EXACTO hasta el ultimo registro valido (65535) tiene
+// que seguir funcionando: la guarda del desborde no puede rechazar el caso
+// legitimo. La variable se publica en modo espejo justo en 65534-65535 (un
+// Float32, 2 registros); el diagnostico va en 0, lejos, para no interferir.
+func TestReadHoldingAllowsRangeEndingExactlyAtMax(t *testing.T) {
+	d := &device.Device{
+		Name:    "TOPE",
+		Conn:    device.ConnConfig{Host: "h", Port: 502},
+		Poll:    device.PollConfig{Interval: time.Second},
+		Publish: device.PublishConfig{Unit: 1, Mode: device.Mirror, Diag: 0},
+		Variables: []device.Variable{
+			{Name: "v", FC: 3, Addr: 65534, Type: device.Float32, Order: device.ABCD, Scale: 1},
+		},
+	}
+	s := New([]*device.Device{d})
+	if _, ok := s.ReadHolding(1, 65534, 2); !ok {
+		t.Fatal("un rango que termina justo en el registro 65535 (el ultimo valido) tiene que poder leerse")
 	}
 }
 
@@ -291,14 +384,27 @@ func TestNewDeviceStartsUnreachable(t *testing.T) {
 	if snap.Status != StatusUnreachable {
 		t.Fatalf("un equipo recien creado tiene que arrancar Unreachable, hubo %v", snap.Status)
 	}
+	// Minor de la revision, absorbido junto con el Important de la gracia
+	// (mismo campo, misma causa): un equipo recien creado tiene que contar
+	// TODAS sus variables como falladas, no cero -- Unreachable con 0 fallas
+	// es la misma mentira que Status en su cero-valor, solo que en otro
+	// campo del mismo diagnostico.
+	if snap.Failed != len(d.Variables) {
+		t.Fatalf("un equipo recien creado tiene que contar todas sus variables como falladas, hubo %d de %d",
+			snap.Failed, len(d.Variables))
+	}
 
-	// Bloque de diagnostico de ambientDevice: Diag=10, estado en Diag+5=15.
-	regs, ok := s.ReadHolding(1, 15, 1)
+	// Bloque de diagnostico de ambientDevice: Diag=10, fallas en Diag+4=14,
+	// estado en Diag+5=15.
+	regs, ok := s.ReadHolding(1, 14, 2)
 	if !ok {
 		t.Fatal("no se pudo leer el bloque de diagnostico")
 	}
-	if Status(regs[0]) != StatusUnreachable {
-		t.Fatalf("el estado en el bloque de diagnostico tiene que ser Unreachable, hubo %d", regs[0])
+	if regs[0] != uint16(len(d.Variables)) {
+		t.Fatalf("la cantidad de fallas en el diagnostico tiene que ser %d, hubo %d", len(d.Variables), regs[0])
+	}
+	if Status(regs[1]) != StatusUnreachable {
+		t.Fatalf("el estado en el bloque de diagnostico tiene que ser Unreachable, hubo %d", regs[1])
 	}
 }
 

@@ -24,9 +24,17 @@ type Snapshot struct {
 	Values map[string]float64
 	Mask   []uint16
 	Cycle  uint16
+	// Epoch es el latido: se actualiza TODOS los ciclos, terminen o no en
+	// una lectura buena. Es lo que se publica en el bloque de diagnostico
+	// Modbus -- un contrato con el SCADA, no se le cambia el significado.
 	Epoch  int64
 	Status Status
 	Failed int
+	// LastGoodEpoch es el epoch del ultimo ciclo con al menos una lectura
+	// buena; cero si todavia no hubo ninguna. A diferencia de Epoch, esto SI
+	// se congela cuando el equipo deja de responder -- es lo que permite
+	// medir la antiguedad real del dato en /api/salud (ver internal/web).
+	LastGoodEpoch int64
 }
 
 type devState struct {
@@ -40,6 +48,12 @@ type devState struct {
 	epoch       int64
 	status      Status
 	failed      int
+	// lastGoodEpoch es el epoch del ULTIMO ciclo que trajo al menos una
+	// lectura buena (values no vacio en Update) -- a proposito distinto de
+	// epoch, que se actualiza TODOS los ciclos y es el latido del gateway
+	// (el contrato del bloque de diagnostico Modbus, que no se toca). Cero
+	// significa "nunca hubo ninguna lectura buena". Ver Snapshot.LastGoodEpoch.
+	lastGoodEpoch int64
 }
 
 // Store es el mapa unificado en memoria. Los pollers escriben con Update, y
@@ -79,8 +93,12 @@ func New(devs []*device.Device) *Store {
 			// asi que sin esto el bloque de diagnostico Modbus -- el canal
 			// que consume el SCADA -- publicaria "todo bien" para un equipo
 			// que jamas respondio. Arranca en StatusUnreachable, que es la
-			// verdad hasta el primer Update.
+			// verdad hasta el primer Update. failed acompaña al mismo estado
+			// por la misma razon: contarlo en cero mentiria igual que Status
+			// en su cero-valor -- un equipo que nunca respondio no tiene
+			// "cero variables en falla", tiene TODAS en falla.
 			status: StatusUnreachable,
+			failed: len(d.Variables),
 		}
 		var off uint16
 		for _, v := range d.Variables {
@@ -188,6 +206,16 @@ func (s *Store) Update(devName string, values map[string]float64, mask []uint16,
 	}
 	copy(ds.mask, mask)
 	ds.cycle, ds.epoch, ds.status = cycle, epoch, st
+	// lastGoodEpoch solo avanza si este ciclo trajo al menos una lectura
+	// buena -- a diferencia de epoch, que se acaba de actualizar arriba SIN
+	// esa condicion porque es el latido del gateway (el poller sigue vivo),
+	// no la frescura del dato. Confundir los dos es el bug que /api/salud
+	// tenia: con epoch solo, la edad publicada quedaba clavada cerca de cero
+	// para un equipo caido mientras el gateway seguia poleando -- ver
+	// Snapshot.LastGoodEpoch y el endpoint de salud en internal/web.
+	if len(values) > 0 {
+		ds.lastGoodEpoch = epoch
+	}
 
 	ds.failed = 0
 	for i := range ds.dev.Variables {
@@ -238,6 +266,7 @@ func (s *Store) Snapshot(devName string) Snapshot {
 	return Snapshot{
 		Device: devName, Values: vals, Mask: mask, Cycle: ds.cycle,
 		Epoch: ds.epoch, Status: ds.status, Failed: ds.failed,
+		LastGoodEpoch: ds.lastGoodEpoch,
 	}
 }
 
@@ -259,7 +288,14 @@ func (s *Store) ReadHolding(unit byte, addr, count uint16) ([]uint16, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	h := s.holding[unit]
-	if h == nil {
+	// addr+count en aritmetica de uint16 puede desbordar (por ejemplo
+	// addr=65530, count=10): el rango pedido se sale del espacio de
+	// direcciones Modbus [0,65535], que no existe, pero la suma envuelta
+	// puede caer de vuelta en direcciones bajas que SI estan mapeadas (de
+	// otro equipo) y devolver datos ajenos como si fueran del rango pedido.
+	// La comparacion en int, antes de que el bucle de abajo haga la suma en
+	// uint16, es lo que lo evita.
+	if h == nil || int(addr)+int(count) > 0x10000 {
 		return nil, false
 	}
 	out := make([]uint16, count)
@@ -278,7 +314,9 @@ func (s *Store) ReadCoils(unit byte, addr, count uint16) ([]bool, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	c := s.coils[unit]
-	if c == nil {
+	// Mismo desborde que ReadHolding (ver ahi el comentario), en el espacio
+	// de coils.
+	if c == nil || int(addr)+int(count) > 0x10000 {
 		return nil, false
 	}
 	out := make([]bool, count)
