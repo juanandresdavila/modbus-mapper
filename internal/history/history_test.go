@@ -3,6 +3,7 @@ package history
 import (
 	"fmt"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -18,6 +19,32 @@ func openTemp(t *testing.T) *DB {
 	}
 	t.Cleanup(func() { db.Close() })
 	return db
+}
+
+// Menor de la re-revision: busy_timeout y journal_mode se mueven a la
+// cadena de conexion (en vez de un PRAGMA imperativo suelto despues de
+// abrir) para que valgan tambien si la capa de conexiones llegara a
+// descartar la conexion fisica y abrir una nueva -- modernc.org/sqlite
+// aplica los parametros de la DSN a cada conexion que abre, no solo a la
+// primera. Este test verifica que efectivamente quedaron seteados.
+func TestOpenSetsBusyTimeoutAndWALViaConnectionString(t *testing.T) {
+	db := openTemp(t)
+
+	var timeout int
+	if err := db.sql.QueryRow(`PRAGMA busy_timeout`).Scan(&timeout); err != nil {
+		t.Fatal(err)
+	}
+	if timeout != 5000 {
+		t.Fatalf("busy_timeout tenia que ser 5000, hubo %d", timeout)
+	}
+
+	var mode string
+	if err := db.sql.QueryRow(`PRAGMA journal_mode`).Scan(&mode); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.EqualFold(mode, "wal") {
+		t.Fatalf("journal_mode tenia que ser wal, hubo %q", mode)
+	}
 }
 
 func TestHeartbeat(t *testing.T) {

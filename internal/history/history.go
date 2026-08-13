@@ -78,35 +78,35 @@ func Open(path string) (*DB, error) {
 			return nil, err
 		}
 	}
-	sq, err := sql.Open("sqlite", path)
+	// busy_timeout y journal_mode van en la cadena de conexion, no como
+	// PRAGMA imperativo despues de abrir: modernc.org/sqlite aplica los
+	// parametros de la DSN a CADA conexion fisica que abre (ver su
+	// driver.go), no solo a la primera. Un PRAGMA suelto despues de Open()
+	// solo alcanza a la conexion que estaba abierta en ese momento -- si la
+	// capa de conexiones de database/sql llegara a descartarla y abrir una
+	// nueva (por ejemplo tras un error), la nueva arrancaria sin
+	// busy_timeout, silenciosamente. En la DSN, en cambio, es una propiedad
+	// del COMO se abre, no de un paso extra que hay que acordarse de repetir.
+	dsn := path + "?_busy_timeout=5000&_journal_mode=WAL"
+	sq, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err
 	}
-	// SQLite solo admite un escritor genuino a la vez (aunque WAL, abajo,
-	// deja leer en paralelo). Los pollers arrancan en un bucle apretado (ver
+	// SQLite solo admite un escritor genuino a la vez (aunque WAL deja leer
+	// en paralelo). Los pollers arrancan en un bucle apretado (ver
 	// runServe), asi que sus tickers quedan practicamente alineados y todos
 	// terminan escribiendo (Heartbeat, RecordEvidence, RecordEvent) en el
 	// mismo instante, ciclo tras ciclo. Con el pool por defecto de
 	// database/sql, eso abre varias conexiones fisicas del mismo proceso que
 	// compiten entre si por el lock de escritura y se devuelven "database is
 	// locked" unas a otras -- medido: 65% de las escrituras perdidas con 6
-	// equipos a 1 Hz. Ademas PRAGMA busy_timeout (la espera antes de fallar,
-	// mas abajo) es una propiedad POR CONEXION: con el pool sin acotar no
-	// hay garantia de que se haya aplicado en la conexion que atiende cada
-	// consulta. Limitar a una sola conexion fisica resuelve las dos cosas a
-	// la vez: elimina la contencion entre conexiones del propio proceso (que
-	// era la mayoria del problema medido) y hace que el busy_timeout, seteado
-	// una vez aca, valga para todo lo que el proceso haga contra esta base.
-	// Lo que queda -- contencion con OTRO proceso, por ejemplo `sqlite3
-	// met_history.db` abierto a mano mientras el gateway corre -- es
-	// justamente lo que el timeout de espera cubre.
+	// equipos a 1 Hz. Limitar a una sola conexion fisica elimina esa
+	// contencion entre conexiones del propio proceso (que era la mayoria del
+	// problema medido) sin riesgo de bloqueo mutuo -- no hay una segunda
+	// conexion con la que competir por el lock. Lo que queda -- contencion
+	// con OTRO proceso, por ejemplo `sqlite3 met_history.db` abierto a mano
+	// mientras el gateway corre -- es justamente lo que busy_timeout cubre.
 	sq.SetMaxOpenConns(1)
-	if _, err := sq.Exec(`PRAGMA busy_timeout = 5000`); err != nil {
-		return nil, err
-	}
-	if _, err := sq.Exec(`PRAGMA journal_mode=WAL`); err != nil {
-		return nil, err
-	}
 	if _, err := sq.Exec(schema); err != nil {
 		return nil, fmt.Errorf("creando el esquema: %w", err)
 	}
