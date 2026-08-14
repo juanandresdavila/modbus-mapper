@@ -390,3 +390,7 @@ mismo binario de tests (reconexión, cortes, watchdog), y los tests de carga de
 los dos YAML de ejemplo. **Nunca se testea contra un equipo real** — un
 barrido de direcciones puede dejar a un equipo de campo rechazando conexiones
 por un buen rato, y eso no se arriesga ni en un test.
+
+## Licencia
+
+MIT — ver [`LICENSE`](LICENSE).
